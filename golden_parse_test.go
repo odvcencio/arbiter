@@ -135,7 +135,7 @@ func TestGoldenParseResults(t *testing.T) {
 			name:      "parse_error",
 			src:       `rule T { when { x > } then A {} }`,
 			wantError: true,
-			wantSExpr: `(ERROR (ERROR) (identifier) (comparison_expr (identifier) (identifier)) (ERROR))`,
+			wantSExpr: `(source_file (ERROR (identifier) (comparison_expr (identifier) (ERROR (ERROR)) (identifier)) (identifier) (ERROR) (ERROR)))`,
 		},
 		{
 			name:      "const_cycle",
@@ -146,19 +146,16 @@ func TestGoldenParseResults(t *testing.T) {
 		},
 		{
 			// Canary for the grammar/test mismatch fixed alongside this test:
-			// the current pinned gotreesitter (and this repo's grammar.bin,
-			// which has no comma separator in input_field) silently drops the
-			// unexpected comma instead of reporting it. A gotreesitter bump
-			// that tightens GLR error recovery is expected to flip this
-			// entry's wantError to true; if it does, that is exactly the
-			// "fails loudly" signal this test exists for. It is not evidence
-			// that input fields should take commas — see
+			// input_field takes no comma separator. Older gotreesitter silently
+			// dropped the unexpected comma; gotreesitter v0.59.0 tightens GLR
+			// error recovery and reports it as an ERROR node. See
 			// TestTemplateReusedWithDifferentArgs and the real .arb files in
 			// chitin-choir / buckley / continuum for the authoritative,
 			// comma-free syntax.
 			name:      "comma_input_leniency_canary",
 			src:       `input { a: number, b: number }`,
-			wantSExpr: `(source_file (input_declaration (input_field (identifier) (input_field_type)) (input_field (identifier) (input_field_type))))`,
+			wantError: true,
+			wantSExpr: `(source_file (input_declaration (input_field (identifier) (input_field_type)) (ERROR (ERROR)) (input_field (identifier) (input_field_type))))`,
 		},
 	}
 
