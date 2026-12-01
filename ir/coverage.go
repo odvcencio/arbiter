@@ -343,22 +343,37 @@ func (w *coverageWalker) gap(end uint32) error {
 }
 
 func (w *coverageWalker) walk(n, parent *gotreesitter.Node) error {
+	if n.IsError() && n.ChildCount() == 0 {
+		// A leaf ERROR holds skipped/unrecognized bytes; leave them uncovered
+		// so w.gap reports their exact position and coverage kind.
+		return nil
+	}
 	kind := n.Type(w.lang)
 	numericLiteral := kind == "number_literal" || kind == "decimal_literal" || kind == "quantity_literal"
-	if w.arith && numericLiteral {
+	if numericLiteral {
 		// Signed literals contain a visible sign and a hidden immediate
 		// token. Recovery can retain only the sign, without HasError.
 		// Check the whole literal before treating its span as opaque.
 		text := string(w.source[n.StartByte():n.EndByte()])
-		if kind != "number_literal" {
-			parts := strings.Fields(text)
-			if len(parts) != 2 {
-				return fmt.Errorf("invalid %s", kind)
+		if !w.arith && (text == "-" || text == "+") {
+			if err := w.gap(n.StartByte()); err != nil {
+				return err
 			}
-			text = parts[0]
+			pos := int(n.StartByte())
+			inDecl := w.inDeclaration(uint32(pos)) || (w.looseStart >= 0 && pos >= w.looseStart)
+			return newCoverageError(w.source, pos, CoverageOperator, inDecl)
 		}
-		if _, err := strconv.ParseFloat(text, 64); err != nil {
-			return fmt.Errorf("invalid %s: %w", kind, err)
+		if w.arith {
+			if kind != "number_literal" {
+				parts := strings.Fields(text)
+				if len(parts) != 2 {
+					return fmt.Errorf("invalid %s", kind)
+				}
+				text = parts[0]
+			}
+			if _, err := strconv.ParseFloat(text, 64); err != nil {
+				return fmt.Errorf("invalid %s: %w", kind, err)
+			}
 		}
 	}
 	if n.ChildCount() == 0 || numericLiteral {
