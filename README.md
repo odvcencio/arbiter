@@ -1,12 +1,12 @@
 # arbiter
 
-## What's new in v1.15.0
+## What's new in v1.15.1
 
-- Export compiled rules and segments for exact replay and compare policy decisions before upgrading. See the [policy upgrade guide](docs/policy-upgrades.md).
-- Use empty lists in policies and tests, track coverage by strategy candidate, and run `arbiter eval --json` for machine-readable results.
-- Keep workflow deliveries through queue backpressure and restart, and commit runtime overrides only after their writes succeed.
+- Game AI bundles preserve decision tags when hashing rule names, and view binding checks each rule and lookup scope.
+- Compiled and loaded rules agree on dynamic regex matching. Ordered comparisons with NaN return false, and table lookups sort string columns lexicographically.
+- List literals in compiled rules require values that resolve to constants. Supply runtime collections through the data context.
 
-See the [v1.15.0 changelog](CHANGELOG.md#1150--2026-12-03) for SDK and CLI behavior changes.
+See the [v1.15.1 changelog](CHANGELOG.md#1151--2026-12-03) for the full release notes.
 
 ---
 
@@ -34,11 +34,11 @@ Choose the lightest sufficient mode:
 - `expert` = fact mutation until quiescence
 - `arbiter` = long-lived loop over sources and outcomes
 
-The parser is built on [gotreesitter](https://github.com/odvcencio/gotreesitter), a pure-Go reimplementation of the tree-sitter runtime — no CGo, no C toolchain, no generated files. Cross-compiles to any `GOOS`/`GOARCH` target Go supports, including WASM.
+The pure-Go parser loads an embedded parse table generated from Arbiter's Go grammar. It cross-compiles to WASM. [Go grammar](grammar/dsl/grammar.go) · [gotreesitter](https://github.com/odvcencio/gotreesitter)
 
 Standalone reference material lives under [`docs/`](docs):
 
-- [`docs/language/grammar.ebnf`](docs/language/grammar.ebnf) is the tooling-facing language specification.
+- Use the generated grammar for editor integrations. The EBNF guide describes the language structure. [Tree-sitter grammar](grammar/grammar.json) · [EBNF guide](docs/language/grammar.ebnf)
 - [`docs/self-hosted.md`](docs/self-hosted.md) is the recommended self-hosted profile for a single team or trust boundary.
 - [`docs/game-ai.md`](docs/game-ai.md) shows how to run CPU players in a deterministic game with package `gameai`, on the server and in the browser.
 

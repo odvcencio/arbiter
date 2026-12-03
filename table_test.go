@@ -5,6 +5,22 @@ import (
 	"testing"
 )
 
+func TestTableRejectsDuplicateColumns(t *testing.T) {
+	const src = `
+table options {
+    score: number | score: number
+    9             | 21
+}
+rule R { when { true } then Out {
+    let row = lookup options where score > 10
+    value: row.score
+} }
+`
+	if _, err := Compile([]byte(src)); err == nil || !strings.Contains(err.Error(), `table options: duplicate column "score"`) {
+		t.Fatalf("Compile = %v, want a duplicate column error", err)
+	}
+}
+
 func TestTableLookupEndToEnd(t *testing.T) {
 	src := []byte(`
 table ladder {

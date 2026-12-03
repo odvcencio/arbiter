@@ -27,9 +27,9 @@ type Match struct {
 	Params []Param
 }
 
-// Param returns the parameter named key.
+// Param returns the last assignment for key, as in map-based evaluation.
 func (m *Match) Param(key string) (Value, bool) {
-	for i := range m.Params {
+	for i := len(m.Params) - 1; i >= 0; i-- {
 		if m.Params[i].Key == key {
 			return m.Params[i].Value, true
 		}

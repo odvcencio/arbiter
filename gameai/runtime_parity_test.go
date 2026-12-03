@@ -7,6 +7,7 @@ import (
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/bundle/wire"
 	"m31labs.dev/arbiter/gameai"
+	"m31labs.dev/arbiter/vm"
 )
 
 func TestRuntimeMatchAgreesAcrossLoadPaths(t *testing.T) {
@@ -132,5 +133,25 @@ rule R { when { true } then Act {
 	c, err := decision(t, brain, "act").Decide(&unit{}, 0)
 	if err != nil || c.Text("low") != "Alpha" || c.Number("tie") != 3 || c.Text("high") != "Zulu" {
 		t.Fatalf("low=%q tie=%g high=%q err=%v", c.Text("low"), c.Number("tie"), c.Text("high"), err)
+	}
+}
+
+func TestRuntimeUsesLastAssignmentForDuplicateActionParams(t *testing.T) {
+	p := load(t, `
+rule Repeated { when { true } then Act { score: 99, score: 7 } }
+rule Other { when { true } then Act { score: 10 } }
+`)
+	d, err := gameai.NewDecider(p, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := vm.DataFromMap(nil, p.Strings())
+	first, err := d.Decide(ctx, gameai.First(), 0, nil)
+	if err != nil || first.Rule() != "Repeated" || first.Number("score") != 7 {
+		t.Fatalf("first = %q, score = %g, err = %v", first.Rule(), first.Number("score"), err)
+	}
+	best, err := d.Decide(ctx, gameai.Best("score"), 0, nil)
+	if err != nil || best.Rule() != "Other" || best.Score() != 10 {
+		t.Fatalf("best = %q, score = %g, err = %v", best.Rule(), best.Score(), err)
 	}
 }

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## [1.15.1] — 2026-12-03
+
+### Fixed
+
+- Game AI bundles preserve decision tags and string-pool indices when hashing rule names. The build reports tags with active rules. Rebuild older hashed bundles if a rule name also serves as a decision tag.
+- Game AI checks required view fields in each rule, action, and lookup scope. A local binding can no longer hide a missing field in another scope.
+- In-process and bundle-loaded programs agree on dynamic regex patterns. String table lookups sort lexicographically and preserve declaration order for ties.
+- Game AI uses the last assignment to an action parameter, matching stateless evaluation. The compiler rejects duplicate table column names so a lookup filter and its returned row refer to the same column.
+- Ordered comparisons and range checks involving NaN return false. Rounding and absolute value emit the same NaN bits on native and WASM.
+- The compiler rejects runtime expressions in list literals that would otherwise become `null`. Constant, nested, and empty lists still compile. Supply runtime collections through the data context.
+
+### Verification
+
+- CI tests the parser-free Game AI entry point and evaluates the runtime and bundle suites on WASM and native arm64. A grammar freshness test checks the exported Tree-sitter JSON alongside the embedded parse table.
+
 ## [1.15.0] — 2026-12-03
 
 ### Added

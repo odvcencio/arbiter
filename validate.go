@@ -685,6 +685,13 @@ func (v *programValidator) validateTable(table *ir.Table) error {
 	if table == nil {
 		return nil
 	}
+	columns := make(map[string]bool, len(table.Columns))
+	for _, col := range table.Columns {
+		if columns[col.Name] {
+			return spanError(table.Span, "table %s: duplicate column %q", table.Name, col.Name)
+		}
+		columns[col.Name] = true
+	}
 	// Warn if any column name shadows a root input field.
 	if v.program.Input != nil {
 		inputRoots := make(map[string]struct{}, len(v.program.Input.Fields))

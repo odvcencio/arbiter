@@ -1,6 +1,8 @@
 package compiler_test
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 
 	arbiter "m31labs.dev/arbiter"
@@ -69,5 +71,36 @@ rule AgeCheck {
 	}
 	if !hasGte {
 		t.Fatal("expected comparison to emit OpGte")
+	}
+}
+
+func TestCompiledListsRequireConstantValues(t *testing.T) {
+	for _, src := range []string{
+		`rule R { when { score in [limit] } then Out {} }`,
+		`rule R { when { true } then Out { values: [score, 1+2, []] } }`,
+		`rule R { when { let cap = score
+                         true } then Out { values: [[cap]] } }`,
+	} {
+		if _, err := arbiter.Compile([]byte(src)); err == nil || !strings.Contains(err.Error(), "must resolve to compile-time constants") {
+			t.Errorf("Compile(%q) = %v, want a constant-value diagnostic", src, err)
+		}
+	}
+}
+
+func TestCompiledListsPreserveEmptyNestedAndFoldedValues(t *testing.T) {
+	program, err := arbiter.Compile([]byte(`
+const LIMIT = 4
+rule R { when { true } then Out { values: [[], [LIMIT, 1+2, null]] } }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := arbiter.Eval(program, arbiter.DataFromMap(nil, program))
+	if err != nil || len(got) != 1 {
+		t.Fatalf("Eval = %v, %v", got, err)
+	}
+	want := []any{[]any{}, []any{float64(4), float64(3), nil}}
+	if !reflect.DeepEqual(got[0].Params["values"], want) {
+		t.Fatalf("values = %#v, want %#v", got[0].Params["values"], want)
 	}
 }

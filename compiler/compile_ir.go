@@ -42,6 +42,9 @@ func (c *irCompiler) compile() (*CompiledRuleset, error) {
 	// Compile table declarations first so lookups can reference them.
 	for i := range c.program.Tables {
 		ct := c.compileTable(&c.program.Tables[i])
+		if c.err != nil {
+			return nil, c.err
+		}
 		if err := c.pool.Err(); err != nil {
 			return nil, err
 		}
@@ -357,19 +360,19 @@ func (c *irCompiler) exprToPoolValue(exprID ir.ExprID) intern.PoolValue {
 	case ir.ExprDecimalLit:
 		value, err := dec.Parse(expr.String, expr.Unit)
 		if err != nil {
-			return intern.PoolValue{Typ: intern.TypeNull}
+			return c.invalidPoolValue(expr.Span, err)
 		}
 		return intern.PoolValue{Typ: intern.TypeDecimal, Dec: c.pool.Decimal(value)}
 	case ir.ExprQuantityLit:
 		n, _, err := units.Normalize(expr.Number, expr.Unit)
 		if err != nil {
-			return intern.PoolValue{Typ: intern.TypeNull}
+			return c.invalidPoolValue(expr.Span, err)
 		}
 		return intern.PoolValue{Typ: intern.TypeNumber, Num: n}
 	case ir.ExprTimestampLit:
 		n, err := compileTimestampLiteral(expr.String)
 		if err != nil {
-			return intern.PoolValue{Typ: intern.TypeNull}
+			return c.invalidPoolValue(expr.Span, err)
 		}
 		return intern.PoolValue{Typ: intern.TypeNumber, Num: n}
 	case ir.ExprStringLit:
@@ -398,8 +401,15 @@ func (c *irCompiler) exprToPoolValue(exprID ir.ExprID) intern.PoolValue {
 			ListLen: listLen,
 		}
 	default:
-		return intern.PoolValue{Typ: intern.TypeNull}
+		return c.invalidPoolValue(expr.Span, fmt.Errorf("list and table values must resolve to compile-time constants"))
 	}
+}
+
+func (c *irCompiler) invalidPoolValue(span ir.Span, err error) intern.PoolValue {
+	if c.err == nil {
+		c.err = fmt.Errorf("%d:%d: %w", span.StartRow+1, span.StartCol+1, err)
+	}
+	return intern.PoolValue{Typ: intern.TypeNull}
 }
 
 func (c *irCompiler) compileBuiltin(code []byte, expr *ir.Expr) []byte {

@@ -2,7 +2,7 @@ package buildinfo
 
 const (
 	Product                 = "arbiter"
-	Version                 = "1.15.0"
+	Version                 = "1.15.1"
 	OperatorContractVersion = "operator.v1"
 )
 

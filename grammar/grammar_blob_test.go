@@ -2,6 +2,7 @@ package grammar
 
 import (
 	"bytes"
+	"os"
 	"testing"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
@@ -19,6 +20,20 @@ func TestGrammarBinIsCurrent(t *testing.T) {
 	if !bytes.Equal(fresh, grammarBlob) {
 		t.Fatalf("grammar.bin is stale (embedded %d bytes, regenerated %d bytes) — run `go generate ./...`",
 			len(grammarBlob), len(fresh))
+	}
+}
+
+func TestGrammarJSONIsCurrent(t *testing.T) {
+	exported, err := os.ReadFile("grammar.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := grammargen.ExportGrammarJSON(dsl.ArbiterGrammar())
+	if err != nil {
+		t.Fatalf("ExportGrammarJSON: %v", err)
+	}
+	if !bytes.Equal(exported, fresh) {
+		t.Fatal("grammar.json is stale. Run go generate ./...")
 	}
 }
 
