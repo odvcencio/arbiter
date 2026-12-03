@@ -1,14 +1,12 @@
 # arbiter
 
-## What's new in v1.14.0
+## What's new in v1.15.0
 
-**`and`, `or` and `not` group as documented** — conditions that mix them without parentheses, such as `a and not b and c`, could be grouped wrongly, so a rule could fire when it should not; they now follow the documented precedence (`not`, then `and`, then `or`). Recompile and re-test rules that mix these operators without parentheses. See the [details](CHANGELOG.md#1140--2026-11-25).
+- Export compiled rules and segments for exact replay and compare policy decisions before upgrading. See the [policy upgrade guide](docs/policy-upgrades.md).
+- Use empty lists in policies and tests, track coverage by strategy candidate, and run `arbiter eval --json` for machine-readable results.
+- Keep workflow deliveries through queue backpressure and restart, and commit runtime overrides only after their writes succeed.
 
-**Long `and` / `or` chains compile again** — chains of a few hundred terms, which v1.13.1 rejected, now compile in milliseconds, up to the expression depth limit of 2,000 levels.
-
-**Faster tagged evaluation** — `Eval` with `WithTags` remembers which rules each tag set selects. Results are unchanged.
-
-**Security fixes** — Go 1.26.11 fixes GO-2026-6859 and OpenTelemetry v1.47.0 fixes GO-2026-6974.
+See the [v1.15.0 changelog](CHANGELOG.md#1150--2026-12-03) for SDK and CLI behavior changes.
 
 ---
 

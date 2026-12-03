@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## [1.15.0] — 2026-12-03
+
+### Added
+
+- **Compiled rule artifacts.** Export rules and segments with `arbiter compile --rules-artifact policy.arbrules`. The registry retains the compiled bytes across restarts, and agents validate and use the same artifact during bundle sync.
+- **Policy upgrade checks.** `arbiter diff --audit` compares two policies using the same recorded facts, time, and overrides. `--fail-on-change` exits on decision drift. `arbiter replay --require-exact` checks rule results against the recorded artifact digest, time, and override snapshot. See the [policy upgrade guide](docs/policy-upgrades.md).
+- **Policy authoring and tests.** Use `[]` in policy expressions and `.test.arb` fixtures. Coverage reports strategy candidates and fallbacks. The threshold counts both rules and strategy candidates.
+- **JSON evaluation.** `arbiter eval --json` emits a `matched` array. Add `--explain` for the `arbitrace` array.
+
+### Changed
+
+- CLI commands reject unknown flags and missing flag values. Check existing scripts for arguments that earlier releases ignored.
+- Node, Python, and Rust SDKs send state-changing RPCs once. Inspect the current state after a transport error before repeating a mutation, especially rollback.
+- Update gotreesitter to v0.59.0 and regenerate the grammar tables.
+
+### Fixed
+
+- Failed override writes leave the live and persisted state unchanged.
+- Continuous arbiters journal the full delivery batch before advancing outcome checkpoints. Staged deliveries survive queue backpressure and restart when a delivery log is configured.
+- The Node SDK encodes plain JavaScript contexts and facts as Protobuf Struct values, including nested objects, nulls, and empty lists. CI runs all three SDK smoke tests against the Go server.
+
+### Upgrading an existing registry
+
+The first start with artifact support compiles legacy stored source and pins the resulting rules. Compare candidate decisions with the prior audit log before restarting. Flags, strategies, and expert programs still compile from source.
+
 ## [1.14.0] — 2026-11-25
 
 ### Added
