@@ -10,12 +10,12 @@ import (
 	"strings"
 	"testing"
 
+	"google.golang.org/grpc"
 	"m31labs.dev/arbiter"
 	arbiterv1 "m31labs.dev/arbiter/api/arbiter/v1"
 	"m31labs.dev/arbiter/internal/buildinfo"
 	"m31labs.dev/arbiter/internal/grpcutil"
 	"m31labs.dev/arbiter/internal/statusview"
-	"google.golang.org/grpc"
 )
 
 func TestFormatCLIErrorPreservesDiagnostics(t *testing.T) {
@@ -58,7 +58,7 @@ func TestFormatCLIErrorPrefixesGenericErrors(t *testing.T) {
 }
 
 func TestParseRemoteInspectConfigSupportsFailFlags(t *testing.T) {
-	cfg := parseRemoteInspectConfig([]string{
+	cfg, err := parseRemoteInspectConfig([]string{
 		"grpcs://arbiter.internal:7443",
 		"--json",
 		"--fail-on-issues",
@@ -67,6 +67,9 @@ func TestParseRemoteInspectConfigSupportsFailFlags(t *testing.T) {
 		"--ca-file", "/tmp/ca.pem",
 		"--server-name", "arbiter.internal",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if cfg.target != "grpcs://arbiter.internal:7443" || !cfg.jsonOut || !cfg.failOnIssues || !cfg.failOnContractMismatch || cfg.token != "secret" || cfg.caFile != "/tmp/ca.pem" || cfg.serverName != "arbiter.internal" {
 		t.Fatalf("unexpected remote inspect config: %+v", cfg)
 	}

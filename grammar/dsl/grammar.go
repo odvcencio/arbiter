@@ -1004,7 +1004,7 @@ func ArbiterGrammar() *Grammar {
 	))
 
 	g.Define("list_literal", Seq(
-		Str("["), CommaSep1(Sym("_expr")), Optional(Str(",")), Str("]"),
+		Str("["), Optional(Seq(CommaSep1(Sym("_expr")), Optional(Str(",")))), Str("]"),
 	))
 
 	// --- Terminals ---

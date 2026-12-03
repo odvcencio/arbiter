@@ -23,6 +23,10 @@ func commandNames() []string {
 // runCompletion prints a shell completion script for arbiter. The first
 // argument selects the shell: bash, zsh, or fish.
 func runCompletion(args []string) error {
+	args, _, err := parseArguments(args, 1, "", "")
+	if err != nil {
+		return err
+	}
 	shell := "bash"
 	if len(args) > 0 && args[0] != "" {
 		shell = args[0]

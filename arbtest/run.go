@@ -48,7 +48,7 @@ func RunFile(path string, opts Options) (*FileResult, error) {
 		flagsLoaded bool
 	)
 
-	if len(suite.Tests) > 0 || suiteNeedsContinuous(suite) {
+	if len(suite.Tests) > 0 || len(suite.Scenarios) > 0 {
 		full, err = arbiter.CompileFullFile(bundlePath)
 		if err != nil {
 			return nil, err
@@ -117,9 +117,13 @@ func coveredRuleNames(test TestCase, matched []vm.MatchedRule) []string {
 // rule declaration order in the Covered/Uncovered lists.
 func computeCoverage(full *arbiter.CompileResult, cases []CaseResult) Coverage {
 	covered := make(map[string]bool)
+	coveredCandidates := make(map[string]bool)
 	for _, c := range cases {
 		for _, rn := range c.CoveredRules {
 			covered[rn] = true
+		}
+		for _, candidate := range c.CoveredStrategyCandidates {
+			coveredCandidates[candidate] = true
 		}
 	}
 	var cov Coverage
@@ -137,6 +141,19 @@ func computeCoverage(full *arbiter.CompileResult, cases []CaseResult) Coverage {
 			cov.Covered = append(cov.Covered, name)
 		} else {
 			cov.Uncovered = append(cov.Uncovered, name)
+		}
+	}
+	if full.Program != nil {
+		for _, declaration := range full.Program.Strategies {
+			for _, candidate := range declaration.Candidates {
+				name := declaration.Name + "/" + candidate.Label
+				cov.StrategyCandidatesTotal++
+				if coveredCandidates[name] {
+					cov.CoveredStrategyCandidates = append(cov.CoveredStrategyCandidates, name)
+				} else {
+					cov.UncoveredStrategyCandidates = append(cov.UncoveredStrategyCandidates, name)
+				}
+			}
 		}
 	}
 	return cov
@@ -166,7 +183,7 @@ func runTestCase(test TestCase, full *arbiter.CompileResult, flagSet *flags.Flag
 			result.Error = "flag expectation requires loaded flags"
 			return result
 		}
-		details, err := evaluateStatelessExpectation(expectation, matched, full, flagSet, test.Given)
+		details, err := evaluateStatelessExpectation(expectation, matched, full, flagSet, test.Given, &result)
 		if err != nil {
 			result.Passed = false
 			result.Details = append(result.Details, details...)
@@ -341,7 +358,7 @@ func runContinuousScenario(scenario Scenario, bundlePath string, full *arbiter.C
 	return result
 }
 
-func evaluateStatelessExpectation(expectation Expectation, matched []vm.MatchedRule, full *arbiter.CompileResult, flagSet *flags.Flags, ctx map[string]any) ([]string, error) {
+func evaluateStatelessExpectation(expectation Expectation, matched []vm.MatchedRule, full *arbiter.CompileResult, flagSet *flags.Flags, ctx map[string]any, testResult *CaseResult) ([]string, error) {
 	switch expectation.Kind {
 	case ExpectRule:
 		ruleMatched := false
@@ -390,6 +407,7 @@ func evaluateStatelessExpectation(expectation Expectation, matched []vm.MatchedR
 		if err != nil {
 			return nil, fmt.Errorf("strategy %s: %v", expectation.Target, err)
 		}
+		testResult.CoveredStrategyCandidates = append(testResult.CoveredStrategyCandidates, result.Strategy+"/"+result.Selected)
 		if result.Selected != expectation.Selected {
 			return nil, fmt.Errorf("expected strategy %s selected %s, got %s", expectation.Target, expectation.Selected, result.Selected)
 		}
@@ -664,18 +682,6 @@ func cloneMap(src map[string]any) map[string]any {
 		dst[key] = value
 	}
 	return dst
-}
-
-func suiteNeedsContinuous(suite *Suite) bool {
-	if suite == nil {
-		return false
-	}
-	for _, scenario := range suite.Scenarios {
-		if scenarioUsesContinuous(scenario) {
-			return true
-		}
-	}
-	return false
 }
 
 func scenarioUsesContinuous(scenario Scenario) bool {

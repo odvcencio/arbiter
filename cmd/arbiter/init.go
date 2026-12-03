@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 const scaffoldRules = `# Starter Arbiter ruleset.
@@ -90,17 +89,15 @@ rule Eligible {
 // (default "."). It refuses to overwrite existing files. The scaffold is written
 // to pass `arbiter check --strict` and `arbiter test` out of the box.
 func runInit(args []string) error {
-	dir := "."
-	modular := false
-	for _, a := range args {
-		if a == "--module" {
-			modular = true
-			continue
-		}
-		if !strings.HasPrefix(a, "-") {
-			dir = a
-		}
+	dirs, options, err := parseArguments(args, 1, "", "--module")
+	if err != nil {
+		return err
 	}
+	dir := "."
+	if len(dirs) > 0 {
+		dir = dirs[0]
+	}
+	modular := options.enabled("--module")
 	if modular {
 		return initModule(dir)
 	}

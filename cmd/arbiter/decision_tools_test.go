@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"google.golang.org/protobuf/types/known/wrapperspb"
+	arbiterv1 "m31labs.dev/arbiter/api/arbiter/v1"
 	"m31labs.dev/arbiter/audit"
+	"m31labs.dev/arbiter/grpcserver"
+	"m31labs.dev/arbiter/overrides"
 )
 
 func TestDiffCmdJSONOutput(t *testing.T) {
@@ -36,7 +41,7 @@ rule EscalateLarge {
 `)
 
 	out := captureStdout(t, func() {
-		err := diffCmd(basePath, candidatePath, `[{"request_id":"req-1","amount":25},{"request_id":"req-2","amount":150}]`, "", "request_id", true)
+		err := diffCmd(basePath, candidatePath, `[{"request_id":"req-1","amount":25},{"request_id":"req-2","amount":150}]`, "", "request_id", "", true, false)
 		if err != nil {
 			t.Fatalf("diffCmd: %v", err)
 		}
@@ -84,7 +89,7 @@ rule EscalateLarge {
 	writeJSONL(t, auditPath, record)
 
 	out := captureStdout(t, func() {
-		err := replayCmd(rulesPath, auditPath, "", 0, true)
+		err := replayCmd(rulesPath, auditPath, "", 0, true, false)
 		if err != nil {
 			t.Fatalf("replayCmd: %v", err)
 		}
@@ -174,4 +179,62 @@ func writeJSONL(t *testing.T, path string, records ...audit.DecisionEvent) {
 			t.Fatalf("encode %s: %v", path, err)
 		}
 	}
+}
+
+func TestExactReplayWithRecordedOverride(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	rulePath := writeCLIFile(t, dir, "test.arb", "rule Approve { when { true } then Allow {} }")
+	source, err := os.ReadFile(rulePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditPath := filepath.Join(dir, "audit.jsonl")
+	sink, err := audit.NewJSONLSink(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	server := grpcserver.NewServer(nil, overrides.NewStore(), sink)
+	bundle, err := server.PublishBundle(ctx, &arbiterv1.PublishBundleRequest{Name: "example", Source: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.SetRuleOverride(ctx, &arbiterv1.SetRuleOverrideRequest{
+		BundleId: bundle.BundleId, RuleName: "Approve", KillSwitch: wrapperspb.Bool(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.EvaluateRules(ctx, &arbiterv1.EvaluateRulesRequest{BundleId: bundle.BundleId})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Matched) != 0 {
+		t.Fatalf("expected stored kill switch to disable rule, got %v", result.Matched)
+	}
+	artifact := filepath.Join(dir, "test.arbrules")
+	captureStdout(t, func() {
+		if err := run([]string{"compile", rulePath, "--rules-artifact", artifact}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	out := captureStdout(t, func() {
+		if err := run([]string{"replay", artifact, "--audit", auditPath, "--require-exact", "--json"}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var report replayReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Replayed != 1 || report.Changed != 0 || report.UnverifiedArtifacts != 0 || report.ArtifactMismatches != 0 {
+		t.Fatalf("replay failed to reproduce the recorded decision: %+v", report)
+	}
+
+	candidate := writeCLIFile(t, dir, "candidate.arb", "rule Approve { when { true } then Different {} }")
+	captureStdout(t, func() {
+		if err := run([]string{"diff", artifact, candidate, "--data", "{}", "--fail-on-change"}); err == nil {
+			t.Fatal("changed artifact passed the upgrade gate")
+		}
+	})
 }

@@ -4,10 +4,10 @@
 //
 //	arbiter check <file.arb>                  — validate without emitting
 //	arbiter compile <file.arb>                — compile to bytecode, print stats
-//	arbiter eval <file.arb> --data '{...}'    — compile and eval against JSON
+//	arbiter eval <file.arb> --data '{...}' [--json] — compile and eval against JSON
 //	arbiter strategy <file.arb> [--name Name] --data '{...}' — evaluate one strategy
-//	arbiter diff <base.arb> <candidate.arb> [--data '{...}' | --data-file contexts.json] [--key path] [--json] — compare governed outcomes
-//	arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json] — replay audited rule decisions
+//	arbiter diff <base> <candidate> [--data '{...}' | --data-file contexts.json | --audit decisions.jsonl] [--key path] [--json] [--fail-on-change] — compare governed outcomes
+//	arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json] [--require-exact] — replay audited rule decisions
 //	arbiter expert <file.arb> --envelope '{...}' [--facts '[...]'] — run one expert session
 //	arbiter test [file.test.arb] [--verbose] — test rules, flags, and scenarios against expected outcomes
 //	arbiter fmt <file.arb> [--check]           — format .arb files (--check for CI, exits 1 if unformatted)
@@ -29,6 +29,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -59,7 +60,9 @@ import (
 	"m31labs.dev/arbiter/format"
 	gamebuild "m31labs.dev/arbiter/gameai/build"
 	"m31labs.dev/arbiter/gostruct"
+	"m31labs.dev/arbiter/govern"
 	"m31labs.dev/arbiter/grpcserver"
+	"m31labs.dev/arbiter/internal/atomicfile"
 	"m31labs.dev/arbiter/internal/buildinfo"
 	"m31labs.dev/arbiter/internal/grpcutil"
 	"m31labs.dev/arbiter/internal/statusview"
@@ -71,7 +74,7 @@ import (
 )
 
 const (
-	commandList = "init, check, compile, eval, repl, fmt, strategy, diff, replay, expert, test, explore, import, runtime-capabilities, runtime-status, agent-status, control-status, status-issues, serve, completion"
+	commandList = "init, check, compile, eval, repl, fmt, bundle, strategy, diff, replay, expert, test, explore, import, runtime-capabilities, runtime-status, agent-status, control-status, status-issues, serve, completion"
 	rootUsage   = "Usage: arbiter <command> <file>\nCommands: " + commandList
 )
 
@@ -127,112 +130,59 @@ func run(args []string) error {
 }
 
 func runCheck(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto set.binpb --message pkg.Message]")
-	}
-	strict := false
-	numericProfile := ""
-	for i := 1; i < len(args); i++ {
-		name, value, hasValue := strings.Cut(args[i], "=")
-		switch name {
-		case "--strict":
-			strict = true
-		case "--numeric-profile":
-			if !hasValue {
-				if i+1 >= len(args) {
-					return usageError("--numeric-profile requires a value (integer)")
-				}
-				value = args[i+1]
-				i++
-			}
-			numericProfile = value
-		case "--proto", "--message", "--go", "--type":
-			// Parsed by schemaOptions; skip the separate value of "--flag value".
-			if !hasValue {
-				i++
-			}
-		default:
-			if strings.HasPrefix(args[i], "--") {
-				return usageError(fmt.Sprintf("unknown flag %q for check", args[i]))
-			}
-		}
-	}
-	if numericProfile != "" && numericProfile != "integer" {
-		return usageError(fmt.Sprintf("unknown numeric profile %q (supported: integer)", numericProfile))
-	}
-	opts, err := schemaOptions(args[1:])
+	paths, options, err := parseArguments(args, 1, "--numeric-profile "+schemaFlags, "--strict")
 	if err != nil {
 		return err
 	}
-	return checkWithProfile(args[0], strict, numericProfile, opts...)
+	if len(paths) == 0 {
+		return usageError("Usage: arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto set.binpb --message pkg.Message]")
+	}
+	profile := options.value("--numeric-profile")
+	if profile != "" && profile != "integer" {
+		return usageError(fmt.Sprintf("unknown numeric profile %q (supported: integer)", profile))
+	}
+	opts, err := schemaOptions(options)
+	if err != nil {
+		return err
+	}
+	return checkWithProfile(paths[0], options.enabled("--strict"), profile, opts...)
 }
 
 func runCompile(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter compile <file.arb>")
-	}
-	return compileCmd(args[0])
-}
-
-func runEval(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter eval <file.arb> --data '{...}' [--proto set.binpb --message pkg.Message]")
-	}
-	dataJSON := ""
-	explain := false
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--data":
-			if i+1 < len(args) {
-				dataJSON = args[i+1]
-				i++
-			}
-		case "--explain":
-			explain = true
-		}
-	}
-	if dataJSON == "" {
-		return fmt.Errorf("--data flag is required")
-	}
-	opts, err := schemaOptions(args[1:])
+	paths, options, err := parseArguments(args, 1, "--rules-artifact", "")
 	if err != nil {
 		return err
 	}
-	return evalCmd(args[0], dataJSON, explain, opts...)
+	if len(paths) == 0 {
+		return usageError("Usage: arbiter compile <file.arb> [--rules-artifact output.arbrules]")
+	}
+	return compileCmd(paths[0], options.value("--rules-artifact"))
 }
 
-// schemaOptions parses external-schema binding flags and returns a compile
-// option that type-checks .arb field references against that schema, with zero
-// duplication in the .arb source:
-//
-//	--proto <user.proto|set.binpb> --message <pkg.Message>
-//	--go    <types.go>             --type    <StructName>
-func schemaOptions(args []string) ([]arbiter.Option, error) {
-	var protoPath, message, goPath, goType string
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--proto":
-			if i+1 < len(args) {
-				protoPath = args[i+1]
-				i++
-			}
-		case "--message":
-			if i+1 < len(args) {
-				message = args[i+1]
-				i++
-			}
-		case "--go":
-			if i+1 < len(args) {
-				goPath = args[i+1]
-				i++
-			}
-		case "--type":
-			if i+1 < len(args) {
-				goType = args[i+1]
-				i++
-			}
-		}
+func runEval(args []string) error {
+	paths, options, err := parseArguments(args, 1, "--data "+schemaFlags, "--json --explain")
+	if err != nil {
+		return err
 	}
+	if len(paths) == 0 {
+		return usageError("Usage: arbiter eval <file.arb> --data '{...}' [--json] [--explain] [--proto set.binpb --message pkg.Message]")
+	}
+	data := options.value("--data")
+	if data == "" {
+		return fmt.Errorf("--data flag is required")
+	}
+	opts, err := schemaOptions(options)
+	if err != nil {
+		return err
+	}
+	return evalCmd(paths[0], data, options.enabled("--explain"), options.enabled("--json"), opts...)
+}
+
+// schemaOptions binds .arb field references to a Protobuf message or Go struct.
+
+func schemaOptions(options cliOptions) ([]arbiter.Option, error) {
+	protoPath, message := options.value("--proto"), options.value("--message")
+	goPath, goType := options.value("--go"), options.value("--type")
 
 	var schema *ir.InputSchema
 	var err error
@@ -271,251 +221,138 @@ func schemaOptions(args []string) ([]arbiter.Option, error) {
 }
 
 func runStrategy(args []string) error {
-	if len(args) < 1 {
+	paths, options, err := parseArguments(args, 1, "--name --data", "")
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 || options.value("--data") == "" {
 		return usageError("Usage: arbiter strategy <file.arb> [--name Name] --data '{...}'")
 	}
-	name := ""
-	dataJSON := ""
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--name":
-			if i+1 < len(args) {
-				name = args[i+1]
-				i++
-			}
-		case "--data":
-			if i+1 < len(args) {
-				dataJSON = args[i+1]
-				i++
-			}
-		}
-	}
-	if dataJSON == "" {
-		return fmt.Errorf("--data flag is required")
-	}
-	return strategyCmd(args[0], name, dataJSON)
+	return strategyCmd(paths[0], options.value("--name"), options.value("--data"))
 }
 
 func runDiff(args []string) error {
-	if len(args) < 2 {
-		return usageError("Usage: arbiter diff <base.arb> <candidate.arb> [--data '{...}' | --data-file contexts.json] [--key path] [--json]")
+	paths, options, err := parseArguments(args, 2, "--data --data-file --key --audit", "--json --fail-on-change")
+	if err != nil {
+		return err
 	}
-	dataJSON := ""
-	dataFile := ""
-	keyPath := ""
-	jsonOut := false
-	for i := 2; i < len(args); i++ {
-		switch args[i] {
-		case "--data":
-			if i+1 < len(args) {
-				dataJSON = args[i+1]
-				i++
-			}
-		case "--data-file":
-			if i+1 < len(args) {
-				dataFile = args[i+1]
-				i++
-			}
-		case "--key":
-			if i+1 < len(args) {
-				keyPath = args[i+1]
-				i++
-			}
-		case "--json":
-			jsonOut = true
-		}
+	if len(paths) != 2 {
+		return usageError("Usage: arbiter diff <base> <candidate> [--data '{...}' | --data-file contexts.json | --audit decisions.jsonl] [--key path] [--json] [--fail-on-change]")
 	}
-	return diffCmd(args[0], args[1], dataJSON, dataFile, keyPath, jsonOut)
+	return diffCmd(paths[0], paths[1], options.value("--data"), options.value("--data-file"), options.value("--key"), options.value("--audit"), options.enabled("--json"), options.enabled("--fail-on-change"))
 }
 
 func runReplay(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json]")
+	paths, options, err := parseArguments(args, 1, "--audit --request-id --limit", "--json --require-exact")
+	if err != nil {
+		return err
 	}
-	auditPath := ""
-	requestID := ""
+	if len(paths) == 0 {
+		return usageError("Usage: arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json] [--require-exact]")
+	}
 	limit := 0
-	jsonOut := false
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--audit":
-			if i+1 < len(args) {
-				auditPath = args[i+1]
-				i++
-			}
-		case "--request-id":
-			if i+1 < len(args) {
-				requestID = args[i+1]
-				i++
-			}
-		case "--limit":
-			if i+1 < len(args) {
-				value, err := strconv.Atoi(args[i+1])
-				if err != nil {
-					return fmt.Errorf("invalid --limit %q: %w", args[i+1], err)
-				}
-				limit = value
-				i++
-			}
-		case "--json":
-			jsonOut = true
+	if values := options["--limit"]; len(values) > 0 {
+		limit, err = strconv.Atoi(options.value("--limit"))
+		if err != nil || limit < 0 {
+			return usageError("--limit requires a non-negative integer")
 		}
 	}
-	return replayCmd(args[0], auditPath, requestID, limit, jsonOut)
+	return replayCmd(paths[0], options.value("--audit"), options.value("--request-id"), limit, options.enabled("--json"), options.enabled("--require-exact"))
 }
 
 func runExpert(args []string) error {
-	if len(args) < 1 {
+	paths, options, err := parseArguments(args, 1, "--envelope --facts", "")
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 || options.value("--envelope") == "" {
 		return usageError("Usage: arbiter expert <file.arb> --envelope '{...}' [--facts '[...]']")
 	}
-	envelopeJSON := ""
-	factsJSON := ""
-	for i := 1; i < len(args); i++ {
-		if args[i] == "--envelope" && i+1 < len(args) {
-			envelopeJSON = args[i+1]
-			i++
-		}
-		if args[i] == "--facts" && i+1 < len(args) {
-			factsJSON = args[i+1]
-			i++
-		}
-	}
-	if envelopeJSON == "" {
-		return fmt.Errorf("--envelope flag is required")
-	}
-	return expertCmd(args[0], envelopeJSON, factsJSON)
+	return expertCmd(paths[0], options.value("--envelope"), options.value("--facts"))
 }
 
 func runTest(args []string) error {
+	paths, options, err := parseArguments(args, 1, "--threshold", "--verbose --coverage")
+	if err != nil {
+		return err
+	}
 	path := ""
-	verbose := false
-	coverage := false
+	if len(paths) > 0 {
+		path = paths[0]
+	}
 	threshold := -1.0
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--verbose":
-			verbose = true
-		case "--coverage":
-			coverage = true
-		case "--threshold":
-			coverage = true
-			if i+1 >= len(args) {
-				return usageError("--threshold requires a number between 0 and 100")
-			}
-			v, err := strconv.ParseFloat(args[i+1], 64)
-			if err != nil {
-				return usageError("--threshold requires a number between 0 and 100")
-			}
-			threshold = v
-			i++
-		default:
-			if !strings.HasPrefix(args[i], "-") && path == "" {
-				path = args[i]
-				continue
-			}
-			return usageError("Usage: arbiter test [file.test.arb] [--verbose] [--coverage] [--threshold N]\n\nWrite a .test.arb file next to your .arb bundle to test rules, flags, and scenarios against expected outcomes.")
+	if len(options["--threshold"]) != 0 {
+		threshold, err = strconv.ParseFloat(options.value("--threshold"), 64)
+		if err != nil || math.IsNaN(threshold) || threshold < 0 || threshold > 100 {
+			return usageError("--threshold requires a number between 0 and 100")
 		}
 	}
-	return testCmd(path, verbose, coverage, threshold)
+	return testCmd(path, options.enabled("--verbose"), options.enabled("--coverage") || threshold >= 0, threshold)
 }
 
 func runImport(args []string) error {
-	if len(args) < 1 {
+	paths, options, err := parseArguments(args, 1, "-o", "")
+	if err != nil {
+		return err
+	}
+	if len(paths) == 0 {
 		return usageError("Usage: arbiter import <file.json> [-o output.arb]")
 	}
-	outPath := ""
-	for i := 1; i < len(args); i++ {
-		if args[i] == "-o" && i+1 < len(args) {
-			outPath = args[i+1]
-			i++
-		}
-	}
-	return importCmd(args[0], outPath)
+	return importCmd(paths[0], options.value("-o"))
 }
 
 func runRuntimeCapabilities(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter runtime-capabilities <target> [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
+	cfg, err := parseRemoteInspectConfig(args)
+	if err != nil {
+		return err
 	}
-	cfg := parseRemoteInspectConfig(args)
 	return runtimeCapabilitiesCmd(cfg)
 }
 
 func runRuntimeStatus(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter runtime-status <target> [--json] [--fail-on-issues] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
+	cfg, err := parseRemoteInspectConfig(args)
+	if err != nil {
+		return err
 	}
-	return runtimeStatusCmd(parseRemoteInspectConfig(args))
+	return runtimeStatusCmd(cfg)
 }
 
 func runAgentStatus(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter agent-status <target> [--json] [--fail-on-issues] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
+	cfg, err := parseRemoteInspectConfig(args)
+	if err != nil {
+		return err
 	}
-	return agentStatusCmd(parseRemoteInspectConfig(args))
+	return agentStatusCmd(cfg)
 }
 
 func runControlStatus(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter control-status <target> [--json] [--fail-on-issues] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
+	cfg, err := parseRemoteInspectConfig(args)
+	if err != nil {
+		return err
 	}
-	return controlStatusCmd(parseRemoteInspectConfig(args))
+	return controlStatusCmd(cfg)
 }
 
+const remoteValueFlags = "--token --ca-file --server-name"
+const remoteBoolFlags = "--json --plaintext --fail-on-contract-mismatch"
+
 func runStatusIssues(args []string) error {
-	cfg := remoteInspectConfig{}
-	surface := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--json":
-			cfg.jsonOut = true
-		case "--fail-on-contract-mismatch":
-			cfg.failOnContractMismatch = true
-		case "--surface":
-			if i+1 >= len(args) {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			surface = strings.TrimSpace(args[i+1])
-			i++
-		case "--token":
-			if i+1 >= len(args) {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			cfg.token = args[i+1]
-			i++
-		case "--ca-file":
-			if i+1 >= len(args) {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			cfg.caFile = args[i+1]
-			i++
-		case "--server-name":
-			if i+1 >= len(args) {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			cfg.serverName = args[i+1]
-			i++
-		case "--plaintext":
-			cfg.forceInsecure = true
-		default:
-			if strings.HasPrefix(args[i], "--") {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			if cfg.target != "" {
-				return usageError("Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json] [--fail-on-contract-mismatch] [--token <token>] [--ca-file <pem>] [--server-name <name>] [--plaintext]")
-			}
-			cfg.target = args[i]
-		}
+	targets, options, err := parseArguments(args, 1, remoteValueFlags+" --surface", remoteBoolFlags)
+	if err != nil {
+		return err
 	}
-	return statusIssuesCmd(cfg, surface)
+	return statusIssuesCmd(remoteInspectOptions(targets, options), strings.TrimSpace(options.value("--surface")))
 }
 
 func runExplore(args []string) error {
-	path := ""
-	if len(args) > 0 {
-		path = args[0]
+	paths, _, err := parseArguments(args, 1, "", "")
+	if err != nil {
+		return err
 	}
-	return exploreCmd(path)
+	if len(paths) == 0 {
+		return exploreCmd("")
+	}
+	return exploreCmd(paths[0])
 }
 
 type serveConfig struct {
@@ -552,34 +389,29 @@ type remoteInspectConfig struct {
 	failOnContractMismatch bool
 }
 
-func parseRemoteInspectConfig(args []string) remoteInspectConfig {
-	cfg := remoteInspectConfig{target: args[0]}
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--json":
-			cfg.jsonOut = true
-		case "--fail-on-issues":
-			cfg.failOnIssues = true
-		case "--fail-on-contract-mismatch":
-			cfg.failOnContractMismatch = true
-		case "--token":
-			if i+1 < len(args) {
-				cfg.token = args[i+1]
-				i++
-			}
-		case "--ca-file":
-			if i+1 < len(args) {
-				cfg.caFile = args[i+1]
-				i++
-			}
-		case "--server-name":
-			if i+1 < len(args) {
-				cfg.serverName = args[i+1]
-				i++
-			}
-		case "--plaintext":
-			cfg.forceInsecure = true
-		}
+func parseRemoteInspectConfig(args []string) (remoteInspectConfig, error) {
+	targets, options, err := parseArguments(args, 1, remoteValueFlags, remoteBoolFlags+" --fail-on-issues")
+	if err != nil {
+		return remoteInspectConfig{}, err
+	}
+	if len(targets) == 0 {
+		return remoteInspectConfig{}, usageError("remote inspection requires a target address")
+	}
+	return remoteInspectOptions(targets, options), nil
+}
+
+func remoteInspectOptions(targets []string, options cliOptions) remoteInspectConfig {
+	cfg := remoteInspectConfig{
+		token:                  options.value("--token"),
+		caFile:                 options.value("--ca-file"),
+		serverName:             options.value("--server-name"),
+		forceInsecure:          options.enabled("--plaintext"),
+		jsonOut:                options.enabled("--json"),
+		failOnIssues:           options.enabled("--fail-on-issues"),
+		failOnContractMismatch: options.enabled("--fail-on-contract-mismatch"),
+	}
+	if len(targets) > 0 {
+		cfg.target = targets[0]
 	}
 	return cfg
 }
@@ -597,115 +429,51 @@ func runServe(args []string) error {
 		rateLimitRPM:       600_000,
 		rateLimitBurst:     20_000,
 	}
-	for i := 0; i < len(args); i++ {
-		if args[i] == "--grpc" && i+1 < len(args) {
-			cfg.grpcAddr = args[i+1]
-			i++
-		}
-		if args[i] == "--status" && i+1 < len(args) {
-			cfg.statusAddr = args[i+1]
-			i++
-		}
-		if args[i] == "--audit-file" && i+1 < len(args) {
-			cfg.auditFile = args[i+1]
-			i++
-		}
-		if args[i] == "--bundle-file" && i+1 < len(args) {
-			cfg.bundleFile = args[i+1]
-			i++
-		}
-		if args[i] == "--overrides-file" && i+1 < len(args) {
-			cfg.overridesFile = args[i+1]
-			i++
-		}
-		if args[i] == "--log-level" && i+1 < len(args) {
-			cfg.logLevel = args[i+1]
-			i++
-		}
-		if args[i] == "--data-dir" && i+1 < len(args) {
-			cfg.dataDir = args[i+1]
-			i++
-		}
-		if args[i] == "--ephemeral" {
-			cfg.ephemeral = true
-		}
-		if args[i] == "--auth-token" && i+1 < len(args) {
-			cfg.authTokens = append(cfg.authTokens, args[i+1])
-			i++
-		}
-		if args[i] == "--auth-token-file" && i+1 < len(args) {
-			cfg.authTokenFile = args[i+1]
-			i++
-		}
-		if args[i] == "--tls-cert" && i+1 < len(args) {
-			cfg.tlsCertFile = args[i+1]
-			i++
-		}
-		if args[i] == "--tls-key" && i+1 < len(args) {
-			cfg.tlsKeyFile = args[i+1]
-			i++
-		}
-		if args[i] == "--tls-client-ca" && i+1 < len(args) {
-			cfg.tlsClientCAFile = args[i+1]
-			i++
-		}
-		if args[i] == "--max-recv-bytes" && i+1 < len(args) {
-			value, err := parseIntFlag("--max-recv-bytes", args[i+1], 1)
-			if err != nil {
-				return err
-			}
-			cfg.maxRecvBytes = value
-			i++
-		}
-		if args[i] == "--max-send-bytes" && i+1 < len(args) {
-			value, err := parseIntFlag("--max-send-bytes", args[i+1], 1)
-			if err != nil {
-				return err
-			}
-			cfg.maxSendBytes = value
-			i++
-		}
-		if args[i] == "--session-ttl" && i+1 < len(args) {
-			value, err := time.ParseDuration(args[i+1])
-			if err != nil {
-				return fmt.Errorf("parse --session-ttl: %w", err)
-			}
-			cfg.sessionTTL = value
-			i++
-		}
-		if args[i] == "--session-max" && i+1 < len(args) {
-			value, err := parseIntFlag("--session-max", args[i+1], 0)
-			if err != nil {
-				return err
-			}
-			cfg.sessionMax = value
-			i++
-		}
-		if args[i] == "--session-max-per-owner" && i+1 < len(args) {
-			value, err := parseIntFlag("--session-max-per-owner", args[i+1], 0)
-			if err != nil {
-				return err
-			}
-			cfg.sessionMaxPerOwner = value
-			i++
-		}
-		if args[i] == "--rate-limit-rpm" && i+1 < len(args) {
-			value, err := parseIntFlag("--rate-limit-rpm", args[i+1], 0)
-			if err != nil {
-				return err
-			}
-			cfg.rateLimitRPM = value
-			i++
-		}
-		if args[i] == "--rate-limit-burst" && i+1 < len(args) {
-			value, err := parseIntFlag("--rate-limit-burst", args[i+1], 0)
-			if err != nil {
-				return err
-			}
-			cfg.rateLimitBurst = value
-			i++
+	const values = "--grpc --status --audit-file --bundle-file --overrides-file --log-level --data-dir " +
+		"--auth-token --auth-token-file --tls-cert --tls-key --tls-client-ca --session-ttl " +
+		"--max-recv-bytes --max-send-bytes --session-max --session-max-per-owner --rate-limit-rpm --rate-limit-burst"
+	_, options, err := parseArguments(args, 0, values, "--ephemeral")
+	if err != nil {
+		return err
+	}
+	for _, setting := range []struct {
+		flag string
+		dest *string
+	}{
+		{"--grpc", &cfg.grpcAddr}, {"--status", &cfg.statusAddr}, {"--audit-file", &cfg.auditFile},
+		{"--bundle-file", &cfg.bundleFile}, {"--overrides-file", &cfg.overridesFile},
+		{"--log-level", &cfg.logLevel}, {"--data-dir", &cfg.dataDir}, {"--auth-token-file", &cfg.authTokenFile},
+		{"--tls-cert", &cfg.tlsCertFile}, {"--tls-key", &cfg.tlsKeyFile}, {"--tls-client-ca", &cfg.tlsClientCAFile},
+	} {
+		if len(options[setting.flag]) > 0 {
+			*setting.dest = options.value(setting.flag)
 		}
 	}
+	for _, setting := range []struct {
+		flag string
+		dest *int
+		min  int
+	}{
+		{"--max-recv-bytes", &cfg.maxRecvBytes, 1}, {"--max-send-bytes", &cfg.maxSendBytes, 1},
+		{"--session-max", &cfg.sessionMax, 0}, {"--session-max-per-owner", &cfg.sessionMaxPerOwner, 0},
+		{"--rate-limit-rpm", &cfg.rateLimitRPM, 0}, {"--rate-limit-burst", &cfg.rateLimitBurst, 0},
+	} {
+		for _, value := range options[setting.flag] {
+			*setting.dest, err = parseIntFlag(setting.flag, value, setting.min)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for _, value := range options["--session-ttl"] {
+		cfg.sessionTTL, err = time.ParseDuration(value)
+		if err != nil {
+			return fmt.Errorf("parse --session-ttl: %w", err)
+		}
+	}
+	cfg.authTokens = options["--auth-token"]
+	cfg.ephemeral = options.enabled("--ephemeral")
+
 	return serveCmd(cfg)
 }
 
@@ -864,10 +632,23 @@ func checkWithProfile(path string, strict bool, numericProfile string, opts ...a
 	return nil
 }
 
-func compileCmd(path string) error {
+func compileCmd(path, artifactPath string) error {
 	full, err := arbiter.CompileFullFile(path)
 	if err != nil {
 		return fmt.Errorf("compile %s: %w", path, err)
+	}
+	if artifactPath != "" {
+		if filepath.Ext(artifactPath) != bundle.RulesArtifactExtension {
+			return usageError("--rules-artifact requires an .arbrules output path")
+		}
+		compiled, err := bundle.MarshalRulesArtifact(&arbiter.Program{Ruleset: full.Ruleset, Segments: full.Segments})
+		if err != nil {
+			return err
+		}
+		if err := atomicfile.Write(artifactPath, compiled, 0o600); err != nil {
+			return fmt.Errorf("write rules artifact: %w", err)
+		}
+		fmt.Printf("rules artifact %s (%s)\n", artifactPath, bundle.RulesArtifactDigest(compiled))
 	}
 	rs := full.Ruleset
 
@@ -886,7 +667,7 @@ func compileCmd(path string) error {
 	return nil
 }
 
-func evalCmd(path, dataJSON string, explain bool, opts ...arbiter.Option) error {
+func evalCmd(path, dataJSON string, explain, jsonOut bool, opts ...arbiter.Option) error {
 	prog, err := arbiter.CompileFile(path, opts...)
 	if err != nil {
 		return fmt.Errorf("compile %s: %w", path, err)
@@ -922,6 +703,19 @@ func evalCmd(path, dataJSON string, explain bool, opts ...arbiter.Option) error 
 	matched, trace, err := arbiter.EvalGoverned(prog, arbiter.DataFromMap(ctx, prog), prog.Segments, ctx)
 	if err != nil {
 		return fmt.Errorf("eval: %w", err)
+	}
+	if jsonOut {
+		report := struct {
+			Matched   []audit.RuleMatch       `json:"matched"`
+			Arbitrace *[]govern.ArbitraceStep `json:"arbitrace,omitempty"`
+		}{Matched: toAuditRuleMatches(matched)}
+		if explain {
+			steps := append([]govern.ArbitraceStep{}, trace.Steps...)
+			report.Arbitrace = &steps
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
 	}
 	printMatched(matched)
 	if !explain {
@@ -1036,9 +830,9 @@ func testCmd(path string, verbose, coverage bool, threshold float64) error {
 
 	totalPassed := 0
 	totalFailed := 0
-	totalRules := 0
-	coveredRules := 0
-	var uncovered []string
+	totalRules, coveredRules := 0, 0
+	totalCandidates, coveredCandidates := 0, 0
+	var uncovered, uncoveredCandidates []string
 	for _, item := range paths {
 		result, err := arbtest.RunFile(item, arbtest.Options{Verbose: verbose})
 		if err != nil {
@@ -1049,6 +843,11 @@ func testCmd(path string, verbose, coverage bool, threshold float64) error {
 		totalFailed += result.Failed
 		totalRules += result.Coverage.Total
 		coveredRules += len(result.Coverage.Covered)
+		totalCandidates += result.Coverage.StrategyCandidatesTotal
+		coveredCandidates += len(result.Coverage.CoveredStrategyCandidates)
+		for _, candidate := range result.Coverage.UncoveredStrategyCandidates {
+			uncoveredCandidates = append(uncoveredCandidates, fmt.Sprintf("%s: %s", result.Bundle, candidate))
+		}
 		for _, u := range result.Coverage.Uncovered {
 			uncovered = append(uncovered, fmt.Sprintf("%s: %s", result.Bundle, u))
 		}
@@ -1064,6 +863,14 @@ func testCmd(path string, verbose, coverage bool, threshold float64) error {
 		fmt.Printf("coverage: %d/%d rules (%.1f%%)\n", coveredRules, totalRules, pct)
 		for _, u := range uncovered {
 			fmt.Printf("  uncovered rule %s\n", u)
+		}
+		if totalCandidates > 0 {
+			strategyPct := float64(coveredCandidates) / float64(totalCandidates) * 100
+			fmt.Printf("coverage: %d/%d strategy candidates (%.1f%%)\n", coveredCandidates, totalCandidates, strategyPct)
+			for _, candidate := range uncoveredCandidates {
+				fmt.Printf("  uncovered strategy candidate %s\n", candidate)
+			}
+			pct = float64(coveredRules+coveredCandidates) / float64(totalRules+totalCandidates) * 100
 		}
 		if threshold >= 0 && pct < threshold {
 			return fmt.Errorf("coverage %.1f%% is below threshold %.1f%%", pct, threshold)
@@ -2244,18 +2051,11 @@ func importRules(rules []importRuleJSON, outPath string) error {
 }
 
 func runFmt(args []string) error {
-	check := false
-	var paths []string
-	for _, arg := range args {
-		switch arg {
-		case "--check":
-			check = true
-		case "--write":
-			// Default behavior — explicit flag accepted for clarity.
-		default:
-			paths = append(paths, arg)
-		}
+	paths, options, err := parseArguments(args, -1, "", "--check --write")
+	if err != nil {
+		return err
 	}
+	check := options.enabled("--check")
 	if len(paths) == 0 {
 		return usageError("Usage: arbiter fmt [--check] [--write] <file.arb> [file2.arb ...]")
 	}
@@ -2286,63 +2086,27 @@ func runFmt(args []string) error {
 }
 
 func runBundle(args []string) error {
-	if len(args) < 1 {
-		return usageError("Usage: arbiter bundle <file.arb> [-o output.arbb] [--game] [--keep-names] [--risk-policy policy.arb] [--force] [--sign key.pem]\n       arbiter bundle --verify <file.arbb> --pub <public-key.pem>")
+	paths, options, err := parseArguments(args, 1, "-o --verify --pub --risk-policy --sign", "--game --keep-names --force")
+	if err != nil {
+		return err
 	}
-
-	// Check for --verify mode first.
-	verifyPath := ""
-	pubKeyPath := ""
-	for i := 0; i < len(args); i++ {
-		switch args[i] {
-		case "--verify":
-			if i+1 < len(args) {
-				verifyPath = args[i+1]
-				i++
-			}
-		case "--pub":
-			if i+1 < len(args) {
-				pubKeyPath = args[i+1]
-				i++
+	if len(options["--verify"]) > 0 {
+		if len(paths) != 0 || options.value("--pub") == "" {
+			return usageError("Usage: arbiter bundle --verify <file.arbb> --pub <public-key.pem>")
+		}
+		for flag := range options {
+			if flag != "--verify" && flag != "--pub" {
+				return usageError(fmt.Sprintf("%s cannot be used with --verify", flag))
 			}
 		}
+		return verifyBundle(options.value("--verify"), options.value("--pub"))
 	}
-	if verifyPath != "" {
-		return verifyBundle(verifyPath, pubKeyPath)
+	if len(paths) == 0 || len(options["--pub"]) > 0 {
+		return usageError("Usage: arbiter bundle <file.arb> [-o output.arbb] [--game] [--keep-names] [--risk-policy policy.arb] [--force] [--sign key.pem]")
 	}
-
-	path := args[0]
-	outPath := ""
-	riskPolicyPath := ""
-	signKeyPath := ""
-	force := false
-	game := false
-	keepNames := false
-	for i := 1; i < len(args); i++ {
-		switch args[i] {
-		case "--game":
-			game = true
-		case "--keep-names":
-			keepNames = true
-		case "-o":
-			if i+1 < len(args) {
-				outPath = args[i+1]
-				i++
-			}
-		case "--risk-policy":
-			if i+1 < len(args) {
-				riskPolicyPath = args[i+1]
-				i++
-			}
-		case "--sign":
-			if i+1 < len(args) {
-				signKeyPath = args[i+1]
-				i++
-			}
-		case "--force":
-			force = true
-		}
-	}
+	path, outPath := paths[0], options.value("-o")
+	riskPolicyPath, signKeyPath := options.value("--risk-policy"), options.value("--sign")
+	game, keepNames, force := options.enabled("--game"), options.enabled("--keep-names"), options.enabled("--force")
 	if outPath == "" {
 		outPath = strings.TrimSuffix(path, ".arb") + ".arbb"
 	}

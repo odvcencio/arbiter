@@ -12,6 +12,10 @@ import (
 )
 
 func runRepl(args []string) error {
+	args, _, err := parseArguments(args, 1, "", "")
+	if err != nil {
+		return err
+	}
 	if len(args) < 1 {
 		return usageError("Usage: arbiter repl <file.arb>\n\nCompiles the ruleset once, then evaluates a JSON context per line from stdin.")
 	}

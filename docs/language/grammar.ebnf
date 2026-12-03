@@ -419,7 +419,7 @@ literal            = number_literal
                    | bool_literal
                    | list_literal ;
 
-list_literal       = "[" expression { "," expression } [ "," ] "]" ;
+list_literal       = "[" [ expression { "," expression } [ "," ] ] "]" ;
 bool_literal       = "true" | "false" ;
 
 identifier         = letter { letter | digit | "_" } ;

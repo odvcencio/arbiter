@@ -1,27 +1,35 @@
 package main
 
 import (
-	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/audit"
+	"m31labs.dev/arbiter/bundle"
+	"m31labs.dev/arbiter/govern"
+	"m31labs.dev/arbiter/overrides"
 	"m31labs.dev/arbiter/vm"
 )
 
 type governedProgram struct {
-	Path string
-	Full *arbiter.CompileResult
+	Path    string
+	Program *arbiter.Program
+	Digest  string
 }
 
 type namedContext struct {
-	Key     string         `json:"key"`
-	Context map[string]any `json:"context"`
+	Key       string         `json:"key"`
+	Context   map[string]any `json:"context"`
+	Timestamp time.Time
+	Overrides *overrides.BundleSnapshot
 }
 
 type ruleDelta struct {
@@ -31,11 +39,14 @@ type ruleDelta struct {
 }
 
 type decisionDiff struct {
-	Key       string            `json:"key"`
-	Added     []audit.RuleMatch `json:"added,omitempty"`
-	Removed   []audit.RuleMatch `json:"removed,omitempty"`
-	Changed   []ruleDelta       `json:"changed,omitempty"`
-	Unchanged bool              `json:"unchanged"`
+	Key             string                 `json:"key"`
+	Added           []audit.RuleMatch      `json:"added,omitempty"`
+	Removed         []audit.RuleMatch      `json:"removed,omitempty"`
+	Changed         []ruleDelta            `json:"changed,omitempty"`
+	Unchanged       bool                   `json:"unchanged"`
+	OrderChanged    bool                   `json:"order_changed,omitempty"`
+	BeforeArbitrace []govern.ArbitraceStep `json:"before_arbitrace,omitempty"`
+	AfterArbitrace  []govern.ArbitraceStep `json:"after_arbitrace,omitempty"`
 }
 
 type diffReport struct {
@@ -48,27 +59,32 @@ type diffReport struct {
 }
 
 type replayRecord struct {
-	Key       string            `json:"key"`
-	RequestID string            `json:"request_id,omitempty"`
-	BundleID  string            `json:"bundle_id,omitempty"`
-	Context   map[string]any    `json:"context"`
-	Recorded  []audit.RuleMatch `json:"recorded,omitempty"`
+	Key         string         `json:"key"`
+	RequestID   string         `json:"request_id,omitempty"`
+	BundleID    string         `json:"bundle_id,omitempty"`
+	Context     map[string]any `json:"context"`
+	Timestamp   time.Time
+	Overrides   *overrides.BundleSnapshot
+	RulesDigest string
+	Recorded    []audit.RuleMatch `json:"recorded,omitempty"`
 }
 
 type replayReport struct {
-	RulesPath   string         `json:"rules_path"`
-	AuditPath   string         `json:"audit_path"`
-	Replayed    int            `json:"replayed"`
-	Changed     int            `json:"changed"`
-	Unchanged   int            `json:"unchanged"`
-	Differences []decisionDiff `json:"differences,omitempty"`
+	RulesPath           string         `json:"rules_path"`
+	AuditPath           string         `json:"audit_path"`
+	Replayed            int            `json:"replayed"`
+	Changed             int            `json:"changed"`
+	Unchanged           int            `json:"unchanged"`
+	ArtifactMismatches  int            `json:"artifact_mismatches"`
+	UnverifiedArtifacts int            `json:"unverified_artifacts"`
+	Differences         []decisionDiff `json:"differences,omitempty"`
 }
 
-func diffCmd(basePath, candidatePath, dataJSON, dataFile, keyPath string, jsonOut bool) error {
+func diffCmd(basePath, candidatePath, dataJSON, dataFile, keyPath, auditPath string, jsonOut, failOnChange bool) error {
 	if basePath == "" || candidatePath == "" {
 		return fmt.Errorf("diff requires <base.arb> and <candidate.arb>")
 	}
-	contexts, err := loadNamedContexts(dataJSON, dataFile, keyPath)
+	contexts, err := loadDiffContexts(dataJSON, dataFile, keyPath, auditPath)
 	if err != nil {
 		return err
 	}
@@ -85,10 +101,16 @@ func diffCmd(basePath, candidatePath, dataJSON, dataFile, keyPath string, jsonOu
 	if err != nil {
 		return err
 	}
-	return printDecisionReport(report, jsonOut)
+	if err := printDecisionReport(report, jsonOut); err != nil {
+		return err
+	}
+	if failOnChange && report.Changed > 0 {
+		return fmt.Errorf("%d of %d decisions changed", report.Changed, report.Compared)
+	}
+	return nil
 }
 
-func replayCmd(rulesPath, auditPath, requestID string, limit int, jsonOut bool) error {
+func replayCmd(rulesPath, auditPath, requestID string, limit int, jsonOut, requireExact bool) error {
 	if rulesPath == "" {
 		return fmt.Errorf("replay requires <rules.arb>")
 	}
@@ -107,15 +129,37 @@ func replayCmd(rulesPath, auditPath, requestID string, limit int, jsonOut bool) 
 	if err != nil {
 		return err
 	}
-	return printDecisionReport(report, jsonOut)
+	if err := printDecisionReport(report, jsonOut); err != nil {
+		return err
+	}
+	if requireExact && (report.Replayed == 0 || report.ArtifactMismatches > 0 || report.UnverifiedArtifacts > 0 || report.Changed > 0) {
+		return fmt.Errorf("exact replay requires matching artifacts, recorded overrides and unchanged decisions")
+	}
+	return nil
 }
 
 func loadGovernedProgram(path string) (governedProgram, error) {
+	if filepath.Ext(path) == bundle.RulesArtifactExtension {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return governedProgram{}, err
+		}
+		program, err := bundle.UnmarshalRulesArtifact(data)
+		if err != nil {
+			return governedProgram{}, fmt.Errorf("read %s: %w", path, err)
+		}
+		return governedProgram{Path: path, Program: program, Digest: bundle.RulesArtifactDigest(data)}, nil
+	}
 	full, err := arbiter.CompileFullFile(path)
 	if err != nil {
 		return governedProgram{}, fmt.Errorf("compile %s: %w", path, err)
 	}
-	return governedProgram{Path: path, Full: full}, nil
+	program := &arbiter.Program{Ruleset: full.Ruleset, Segments: full.Segments}
+	artifact, err := bundle.MarshalRulesArtifact(program)
+	if err != nil {
+		return governedProgram{}, err
+	}
+	return governedProgram{Path: path, Program: program, Digest: bundle.RulesArtifactDigest(artifact)}, nil
 }
 
 func diffGovernedPrograms(base, candidate governedProgram, contexts []namedContext) (diffReport, error) {
@@ -126,20 +170,34 @@ func diffGovernedPrograms(base, candidate governedProgram, contexts []namedConte
 		Differences:   make([]decisionDiff, 0),
 	}
 	for _, item := range contexts {
-		before, err := evaluateGoverned(base.Full, item.Context)
+		at := item.Timestamp
+		if at.IsZero() {
+			at = govern.NewRequestCache(nil, item.Context).EvalTime()
+		}
+		var snapshot overrides.BundleSnapshot
+		if item.Overrides != nil {
+			snapshot = *item.Overrides
+		}
+		decision, err := govern.RestoreDecisionSnapshot(item.Context, at, snapshot)
+		if err != nil {
+			return diffReport{}, fmt.Errorf("context %s: %w", item.Key, err)
+		}
+		before, beforeTrace, err := arbiter.EvalDecision(base.Program, decision)
 		if err != nil {
 			return diffReport{}, fmt.Errorf("evaluate %s (%s): %w", base.Path, item.Key, err)
 		}
-		after, err := evaluateGoverned(candidate.Full, item.Context)
+		after, afterTrace, err := arbiter.EvalDecision(candidate.Program, decision)
 		if err != nil {
 			return diffReport{}, fmt.Errorf("evaluate %s (%s): %w", candidate.Path, item.Key, err)
 		}
-		diff := compareRuleMatches(item.Key, before, after)
+		diff := compareRuleMatches(item.Key, toAuditRuleMatches(before), toAuditRuleMatches(after))
 		if diff.Unchanged {
 			report.Unchanged++
 			continue
 		}
 		report.Changed++
+		diff.BeforeArbitrace = beforeTrace.Steps
+		diff.AfterArbitrace = afterTrace.Steps
 		report.Differences = append(report.Differences, diff)
 	}
 	return report, nil
@@ -153,7 +211,12 @@ func replayGovernedProgram(program governedProgram, auditPath string, records []
 		Differences: make([]decisionDiff, 0),
 	}
 	for _, record := range records {
-		after, err := evaluateGoverned(program.Full, record.Context)
+		if record.RulesDigest == "" || record.Overrides == nil || record.Timestamp.IsZero() {
+			report.UnverifiedArtifacts++
+		} else if record.RulesDigest != program.Digest {
+			report.ArtifactMismatches++
+		}
+		after, err := evaluateReplay(program.Program, record)
 		if err != nil {
 			return replayReport{}, fmt.Errorf("replay %s (%s): %w", program.Path, record.Key, err)
 		}
@@ -168,13 +231,35 @@ func replayGovernedProgram(program governedProgram, auditPath string, records []
 	return report, nil
 }
 
-func evaluateGoverned(full *arbiter.CompileResult, ctx map[string]any) ([]audit.RuleMatch, error) {
-	if full == nil || full.Ruleset == nil {
-		return nil, fmt.Errorf("nil compile result")
+func evaluateReplay(prog *arbiter.Program, record replayRecord) ([]audit.RuleMatch, error) {
+	if record.Timestamp.IsZero() {
+		return evaluateGoverned(prog, record.Context)
 	}
-	prog := &arbiter.Program{Ruleset: full.Ruleset, Segments: full.Segments}
+	snapshot := overrides.BundleSnapshot{BundleID: record.BundleID}
+	if record.Overrides != nil {
+		snapshot = *record.Overrides
+		if snapshot.BundleID != record.BundleID {
+			return nil, fmt.Errorf("recorded override bundle %q does not match %q", snapshot.BundleID, record.BundleID)
+		}
+	}
+	decision, err := govern.RestoreDecisionSnapshot(record.Context, record.Timestamp, snapshot)
+	if err != nil {
+		return nil, err
+	}
+	return evaluateDecision(prog, decision)
+}
+
+func evaluateDecision(prog *arbiter.Program, decision govern.DecisionSnapshot) ([]audit.RuleMatch, error) {
+	matches, _, err := arbiter.EvalDecision(prog, decision)
+	if err != nil {
+		return nil, err
+	}
+	return toAuditRuleMatches(matches), nil
+}
+
+func evaluateGoverned(prog *arbiter.Program, ctx map[string]any) ([]audit.RuleMatch, error) {
 	dc := arbiter.DataFromMap(ctx, prog)
-	matched, _, err := arbiter.EvalGoverned(prog, dc, full.Segments, ctx)
+	matched, _, err := arbiter.EvalGoverned(prog, dc, prog.Segments, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -228,6 +313,12 @@ func compareRuleMatches(key string, before, after []audit.RuleMatch) decisionDif
 			diff.Unchanged = false
 		}
 	}
+	if len(diff.Added) == 0 && len(diff.Removed) == 0 && !slices.EqualFunc(before, after, func(a, b audit.RuleMatch) bool {
+		return a.Name == b.Name
+	}) {
+		diff.OrderChanged = true
+		diff.Unchanged = false
+	}
 	return diff
 }
 
@@ -247,6 +338,31 @@ func sameRuleMatch(a, b audit.RuleMatch) bool {
 		a.Action == b.Action &&
 		a.Fallback == b.Fallback &&
 		stableJSON(a.Params) == stableJSON(b.Params)
+}
+
+func loadDiffContexts(dataJSON, dataFile, keyPath, auditPath string) ([]namedContext, error) {
+	if auditPath == "" {
+		return loadNamedContexts(dataJSON, dataFile, keyPath)
+	}
+	if dataJSON != "" || dataFile != "" || keyPath != "" {
+		return nil, fmt.Errorf("--audit supplies facts and keys and cannot be combined with --data, --data-file or --key")
+	}
+	records, err := loadReplayRecords(auditPath, "", 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("audit file contains no rule decisions")
+	}
+	contexts := make([]namedContext, 0, len(records))
+	for _, record := range records {
+		snapshot := record.Overrides
+		if snapshot == nil {
+			snapshot = &overrides.BundleSnapshot{BundleID: record.BundleID}
+		}
+		contexts = append(contexts, namedContext{Key: record.Key, Context: record.Context, Timestamp: record.Timestamp, Overrides: snapshot})
+	}
+	return contexts, nil
 }
 
 func loadNamedContexts(dataJSON, dataFile, keyPath string) ([]namedContext, error) {
@@ -331,37 +447,34 @@ func loadReplayRecords(path, requestID string, limit int) ([]replayRecord, error
 	defer f.Close()
 
 	records := make([]replayRecord, 0)
-	scanner := bufio.NewScanner(f)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 2*1024*1024)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	dec := json.NewDecoder(f)
+	for {
+		offset := dec.InputOffset()
 		var event audit.DecisionEvent
-		if err := json.Unmarshal(line, &event); err != nil {
-			return nil, fmt.Errorf("parse audit line: %w", err)
+		if err := dec.Decode(&event); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("parse audit record at byte %d: %w", offset, err)
 		}
-		if event.Kind != "rules" || len(event.Context) == 0 {
+		if event.Kind != "rules" {
 			continue
 		}
 		if requestID != "" && event.RequestID != requestID {
 			continue
 		}
 		records = append(records, replayRecord{
-			Key:       replayKey(event, len(records)),
-			RequestID: event.RequestID,
-			BundleID:  event.BundleID,
-			Context:   cloneAnyMap(event.Context),
-			Recorded:  cloneRuleMatches(event.Rules),
+			Key:         replayKey(event, len(records)),
+			RequestID:   event.RequestID,
+			BundleID:    event.BundleID,
+			Timestamp:   event.Timestamp,
+			Overrides:   event.Overrides,
+			RulesDigest: event.RulesArtifactSHA256,
+			Context:     cloneAnyMap(event.Context),
+			Recorded:    cloneRuleMatches(event.Rules),
 		})
 		if limit > 0 && len(records) >= limit {
 			break
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	return records, nil
 }
@@ -416,6 +529,9 @@ func renderReplayReport(report replayReport) string {
 	fmt.Fprintf(&b, "rules: %s\n", report.RulesPath)
 	fmt.Fprintf(&b, "audit: %s\n", report.AuditPath)
 	fmt.Fprintf(&b, "replayed %d audit decisions\n", report.Replayed)
+	if report.ArtifactMismatches > 0 || report.UnverifiedArtifacts > 0 {
+		fmt.Fprintf(&b, "artifacts: %d mismatched, %d unverified\n", report.ArtifactMismatches, report.UnverifiedArtifacts)
+	}
 	fmt.Fprintf(&b, "changed: %d\n", report.Changed)
 	fmt.Fprintf(&b, "unchanged: %d\n", report.Unchanged)
 	for _, diff := range report.Differences {
@@ -426,6 +542,9 @@ func renderReplayReport(report replayReport) string {
 
 func renderDecisionDiff(b *strings.Builder, diff decisionDiff) {
 	fmt.Fprintf(b, "\n[%s]\n", diff.Key)
+	if diff.OrderChanged {
+		b.WriteString("  matched rule order changed\n")
+	}
 	for _, match := range sortedRuleMatches(diff.Added) {
 		fmt.Fprintf(b, "  added: %s\n", formatRuleMatch(match))
 	}

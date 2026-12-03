@@ -118,19 +118,25 @@ type CaseResult struct {
 	// CoveredRules names the rules this case exercises — those it matched plus
 	// those named in a rule expectation (so negative tests count too).
 	CoveredRules []string
+	// CoveredStrategyCandidates names the strategy candidates selected during the case.
+	CoveredStrategyCandidates []string
 }
 
-// Coverage reports which of a bundle's rules were exercised by its tests.
+// Coverage reports exercised stateless rules and selected strategy candidates.
 type Coverage struct {
-	Total     int
-	Covered   []string // rule names exercised by at least one test (sorted)
-	Uncovered []string // rule names no test exercises (sorted)
+	Total                       int
+	Covered                     []string
+	Uncovered                   []string
+	StrategyCandidatesTotal     int
+	CoveredStrategyCandidates   []string
+	UncoveredStrategyCandidates []string
 }
 
-// Percent is the fraction of rules covered, 0–100. An empty ruleset is 100%.
+// Percent returns the combined rule and strategy candidate coverage.
 func (c Coverage) Percent() float64 {
-	if c.Total == 0 {
+	total := c.Total + c.StrategyCandidatesTotal
+	if total == 0 {
 		return 100
 	}
-	return float64(len(c.Covered)) / float64(c.Total) * 100
+	return float64(len(c.Covered)+len(c.CoveredStrategyCandidates)) / float64(total) * 100
 }
