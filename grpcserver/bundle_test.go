@@ -1,11 +1,16 @@
 package grpcserver
 
 import (
+	"bytes"
+	"context"
 	"fmt"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/protobuf/types/known/structpb"
+	arbiterv1 "m31labs.dev/arbiter/api/arbiter/v1"
 )
 
 const bundleSourceV1 = `
@@ -240,5 +245,61 @@ func TestRegistryConcurrentPublishesPersistSameState(t *testing.T) {
 		if _, ok := reloaded.Get(id); !ok {
 			t.Errorf("persisted state lost concurrent revision %d", i)
 		}
+	}
+}
+
+func TestRegistryPreservesPinnedRulesAcrossSyncAndRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "bundles.json")
+	registry, err := NewFileRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original, err := registry.Publish("checkout", []byte(bundleSourceV2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousCompiler, err := BuildBundle("checkout", []byte(bundleSourceV1), time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate receiving the same source ID with a pinned artifact from another compiler.
+	pinned, err := BuildBundleWithRulesArtifact("checkout", original.Source, original.Published, previousCompiler.rulesArtifact, previousCompiler.rulesDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := registry.Install(pinned, true); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewFileRegistry(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.List("checkout")) != 1 {
+		t.Fatal("sync changed the published bundle history")
+	}
+	server := NewServer(reopened, nil, nil)
+	payload, err := server.GetBundle(ctx, &arbiterv1.GetBundleRequest{BundleName: "checkout"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if payload.Bundle.GetBundleId() != original.ID ||
+		payload.Bundle.GetRulesArtifactSha256() != previousCompiler.rulesDigest ||
+		!bytes.Equal(payload.RulesArtifact, previousCompiler.rulesArtifact) {
+		t.Fatal("bundle sync payload lost the pinned rules")
+	}
+	facts, err := structpb.NewStruct(map[string]any{"user.score": 720})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := server.EvaluateRules(ctx, &arbiterv1.EvaluateRulesRequest{BundleName: "checkout", Context: facts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.GetMatched()) != 1 || result.Matched[0].GetParams().GetFields()["tier"].GetStringValue() != "gold" {
+		t.Fatalf("evaluated recompiled source instead of the pinned rules: %v", result)
+	}
+	if _, err := BuildBundleWithRulesArtifact("checkout", original.Source, original.Published, previousCompiler.rulesArtifact, original.rulesDigest); err == nil {
+		t.Fatal("accepted a mismatched rules artifact digest")
 	}
 }

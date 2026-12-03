@@ -24,6 +24,15 @@ type DecisionSnapshot struct {
 // Dotted top-level keys overlay nested facts. The reserved __now fact is
 // replaced with at, supplied by the trusted host, in UTC RFC3339Nano form.
 func NewDecisionSnapshot(facts map[string]any, at time.Time, bundleID string, store *overrides.Store) (DecisionSnapshot, error) {
+	return newDecisionSnapshot(facts, at, bundleID, store.FreezeBundle(bundleID))
+}
+
+// RestoreDecisionSnapshot rebuilds a decision from recorded facts, clock and overrides.
+func RestoreDecisionSnapshot(facts map[string]any, at time.Time, snapshot overrides.BundleSnapshot) (DecisionSnapshot, error) {
+	return newDecisionSnapshot(facts, at, snapshot.BundleID, snapshot.Freeze())
+}
+
+func newDecisionSnapshot(facts map[string]any, at time.Time, bundleID string, view overrides.View) (DecisionSnapshot, error) {
 	if at.IsZero() {
 		return DecisionSnapshot{}, fmt.Errorf("decision requires an evaluation time")
 	}
@@ -34,7 +43,7 @@ func NewDecisionSnapshot(facts map[string]any, at time.Time, bundleID string, st
 	at = at.UTC()
 	normalized := NestDottedKeys(cloned.(map[string]any))
 	normalized["__now"] = at.Format(time.RFC3339Nano)
-	return DecisionSnapshot{facts: normalized, at: at, bundleID: bundleID, view: store.FreezeBundle(bundleID)}, nil
+	return DecisionSnapshot{facts: normalized, at: at, bundleID: bundleID, view: view}, nil
 }
 
 // Facts returns an independent copy of the effective facts, including __now.
@@ -49,6 +58,15 @@ func (d DecisionSnapshot) EvalTime() time.Time { return d.at }
 
 // Overrides returns the bundle ID and its immutable override view.
 func (d DecisionSnapshot) Overrides() (string, overrides.View) { return d.bundleID, d.view }
+
+// OverrideSnapshot returns a serializable copy of the exact overrides used.
+func (d DecisionSnapshot) OverrideSnapshot() overrides.BundleSnapshot {
+	snapshot, ok := overrides.SnapshotOf(d.view)
+	if !ok {
+		snapshot.BundleID = d.bundleID
+	}
+	return snapshot
+}
 
 // RequestCache creates isolated decision-local state for segments and prerequisites.
 func (d DecisionSnapshot) RequestCache(segments *SegmentSet) *RequestCache {

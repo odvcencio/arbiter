@@ -189,8 +189,9 @@ func (s *Server) GetBundle(_ context.Context, req *arbiterv1.GetBundleRequest) (
 		return nil, err
 	}
 	return &arbiterv1.GetBundleResponse{
-		Bundle: s.protoBundleSummary(bundle),
-		Source: append([]byte(nil), bundle.Source...),
+		Bundle:        s.protoBundleSummary(bundle),
+		Source:        append([]byte(nil), bundle.Source...),
+		RulesArtifact: append([]byte(nil), bundle.rulesArtifact...),
 	}, nil
 }
 
@@ -300,7 +301,10 @@ func (s *Server) EvaluateRules(ctx context.Context, req *arbiterv1.EvaluateRules
 	if err != nil {
 		return nil, err
 	}
-	prog := &arbiter.Program{Ruleset: bundle.Compiled.Ruleset, Segments: bundle.Compiled.Segments}
+	prog := bundle.ruleProgram
+	if prog == nil {
+		prog = &arbiter.Program{Ruleset: bundle.Compiled.Ruleset, Segments: bundle.Compiled.Segments}
+	}
 	matched, trace, err := arbiter.EvalDecision(prog, decision)
 	elapsed := time.Since(start)
 	evalStatus := "ok"
@@ -337,14 +341,17 @@ func (s *Server) EvaluateRules(ctx context.Context, req *arbiterv1.EvaluateRules
 		})
 	}
 
+	overrideSnapshot := decision.OverrideSnapshot()
 	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
-		Timestamp: decision.EvalTime(),
-		RequestID: req.GetRequestId(),
-		BundleID:  bundle.ID,
-		Kind:      "rules",
-		Context:   decision.Facts(),
-		Rules:     auditRuleMatches(matched),
-		Arbitrace: trace.Steps,
+		Timestamp:           decision.EvalTime(),
+		RequestID:           req.GetRequestId(),
+		BundleID:            bundle.ID,
+		Kind:                "rules",
+		RulesArtifactSHA256: bundle.rulesDigest,
+		Context:             decision.Facts(),
+		Overrides:           &overrideSnapshot,
+		Rules:               auditRuleMatches(matched),
+		Arbitrace:           trace.Steps,
 	})
 	return resp, nil
 }
@@ -384,6 +391,7 @@ func (s *Server) ResolveFlag(ctx context.Context, req *arbiterv1.ResolveFlagRequ
 	}
 
 	env := bundle.Flags.Environment
+	overrideSnapshot := decision.OverrideSnapshot()
 	event := audit.DecisionEvent{
 		Timestamp:   decision.EvalTime(),
 		RequestID:   req.GetRequestId(),
@@ -391,6 +399,7 @@ func (s *Server) ResolveFlag(ctx context.Context, req *arbiterv1.ResolveFlagRequ
 		Environment: env,
 		Kind:        "flag",
 		Context:     decision.Facts(),
+		Overrides:   &overrideSnapshot,
 		Flag: &audit.FlagDecision{
 			Flag:        eval.Flag,
 			Variant:     eval.Variant.Name,
@@ -469,12 +478,14 @@ func (s *Server) EvaluateStrategy(ctx context.Context, req *arbiterv1.EvaluateSt
 		return nil, status.Errorf(codes.Internal, "marshal params: %v", err)
 	}
 
+	overrideSnapshot := decision.OverrideSnapshot()
 	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
 		Timestamp: decision.EvalTime(),
 		RequestID: req.GetRequestId(),
 		BundleID:  bundle.ID,
 		Kind:      "strategy",
 		Context:   decision.Facts(),
+		Overrides: &overrideSnapshot,
 		Strategy: &audit.StrategyDecision{
 			Strategy: result.Strategy,
 			Outcome:  result.Outcome,
@@ -772,15 +783,16 @@ func (s *Server) protoBundleSummary(bundle *Bundle) *arbiterv1.BundleSummary {
 	}
 	active, _ := s.registry.GetActive(bundle.Name)
 	return &arbiterv1.BundleSummary{
-		BundleId:        bundle.ID,
-		Name:            bundle.Name,
-		Checksum:        bundle.Checksum,
-		PublishedAt:     timestamppb.New(bundle.Published),
-		RuleCount:       uint32(bundle.RuleCount),
-		FlagCount:       uint32(bundle.FlagCount),
-		ExpertRuleCount: uint32(bundle.ExpertRuleCount),
-		StrategyCount:   uint32(bundle.StrategyCount),
-		Active:          active != nil && active.ID == bundle.ID,
+		BundleId:            bundle.ID,
+		RulesArtifactSha256: bundle.rulesDigest,
+		Name:                bundle.Name,
+		Checksum:            bundle.Checksum,
+		PublishedAt:         timestamppb.New(bundle.Published),
+		RuleCount:           uint32(bundle.RuleCount),
+		FlagCount:           uint32(bundle.FlagCount),
+		ExpertRuleCount:     uint32(bundle.ExpertRuleCount),
+		StrategyCount:       uint32(bundle.StrategyCount),
+		Active:              active != nil && active.ID == bundle.ID,
 	}
 }
 
@@ -967,6 +979,7 @@ func (s *Server) protoBundleEvent(event bundleEvent) *arbiterv1.BundleEvent {
 		Name:             event.Bundle.Name,
 		Bundle:           s.protoBundleSummary(event.Bundle),
 		Source:           append([]byte(nil), event.Bundle.Source...),
+		RulesArtifact:    append([]byte(nil), event.Bundle.rulesArtifact...),
 		PreviousBundleId: event.PreviousBundleID,
 	}
 }

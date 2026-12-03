@@ -30,12 +30,14 @@ type OverrideLocator struct {
 
 // Bundle is the source payload and metadata received from control plane sync.
 type Bundle struct {
-	ID          string
-	Name        string
-	Checksum    string
-	Source      []byte
-	PublishedAt time.Time
-	Active      bool
+	ID            string
+	Name          string
+	Checksum      string
+	Source        []byte
+	RulesArtifact []byte
+	RulesDigest   string
+	PublishedAt   time.Time
+	Active        bool
 }
 
 // BundleEventType describes why a bundle update was emitted.

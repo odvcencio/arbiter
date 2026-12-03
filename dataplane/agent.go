@@ -422,7 +422,7 @@ func (a *Agent) applyBundle(ctx context.Context, bundle Bundle) error {
 		return err
 	}
 
-	local, err := grpcserver.BuildBundle(bundle.Name, bundle.Source, bundle.PublishedAt)
+	local, err := grpcserver.BuildBundleWithRulesArtifact(bundle.Name, bundle.Source, bundle.PublishedAt, bundle.RulesArtifact, bundle.RulesDigest)
 	if err != nil {
 		err = fmt.Errorf("compile bundle: %w", err)
 		a.recordBundleError(bundle.Name, err)

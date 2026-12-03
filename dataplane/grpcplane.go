@@ -31,7 +31,7 @@ func (g *GRPCControlPlane) GetBundle(ctx context.Context, locator BundleLocator)
 	if err != nil {
 		return nil, err
 	}
-	return bundleFromProto(resp.GetBundle(), resp.GetSource()), nil
+	return bundleFromProto(resp.GetBundle(), resp.GetSource(), resp.GetRulesArtifact()), nil
 }
 
 // WatchBundles opens a long-lived update stream for one bundle name.
@@ -108,7 +108,7 @@ func (s *grpcBundleStream) Recv() (*BundleEvent, error) {
 	}
 	return &BundleEvent{
 		Type:   bundleEventTypeFromProto(event.GetType()),
-		Bundle: *bundleFromProto(event.GetBundle(), event.GetSource()),
+		Bundle: *bundleFromProto(event.GetBundle(), event.GetSource(), event.GetRulesArtifact()),
 	}, nil
 }
 
@@ -142,17 +142,19 @@ func (s *grpcOverrideStream) Close() error {
 	return s.stream.CloseSend()
 }
 
-func bundleFromProto(summary *arbiterv1.BundleSummary, source []byte) *Bundle {
+func bundleFromProto(summary *arbiterv1.BundleSummary, source, artifact []byte) *Bundle {
 	if summary == nil {
 		return &Bundle{Source: append([]byte(nil), source...)}
 	}
 	return &Bundle{
-		ID:          summary.GetBundleId(),
-		Name:        summary.GetName(),
-		Checksum:    summary.GetChecksum(),
-		Source:      append([]byte(nil), source...),
-		PublishedAt: protoTime(summary.GetPublishedAt()),
-		Active:      summary.GetActive(),
+		ID:            summary.GetBundleId(),
+		Name:          summary.GetName(),
+		Checksum:      summary.GetChecksum(),
+		Source:        append([]byte(nil), source...),
+		RulesArtifact: append([]byte(nil), artifact...),
+		RulesDigest:   summary.GetRulesArtifactSha256(),
+		PublishedAt:   protoTime(summary.GetPublishedAt()),
+		Active:        summary.GetActive(),
 	}
 }
 

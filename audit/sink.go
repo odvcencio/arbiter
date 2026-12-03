@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"m31labs.dev/arbiter/govern"
+	"m31labs.dev/arbiter/overrides"
 )
 
 // RuleMatch captures one matched rule for durable auditing.
@@ -109,20 +110,22 @@ type BundleChange struct {
 
 // DecisionEvent is the durable audit record for one governance request.
 type DecisionEvent struct {
-	Timestamp   time.Time              `json:"timestamp"`
-	RequestID   string                 `json:"request_id,omitempty"`
-	BundleID    string                 `json:"bundle_id"`
-	Environment string                 `json:"environment,omitempty"`
-	Kind        string                 `json:"kind"`
-	Context     map[string]any         `json:"context,omitempty"`
-	Rules       []RuleMatch            `json:"rules,omitempty"`
-	Flag        *FlagDecision          `json:"flag,omitempty"`
-	Assignment  *FlagAssignment        `json:"assignment,omitempty"`
-	Strategy    *StrategyDecision      `json:"strategy,omitempty"`
-	Expert      *ExpertDecision        `json:"expert,omitempty"`
-	Override    *OverrideChange        `json:"override,omitempty"`
-	Bundle      *BundleChange          `json:"bundle,omitempty"`
-	Arbitrace   []govern.ArbitraceStep `json:"arbitrace,omitempty"`
+	Timestamp           time.Time                 `json:"timestamp"`
+	RequestID           string                    `json:"request_id,omitempty"`
+	RulesArtifactSHA256 string                    `json:"rules_artifact_sha256,omitempty"`
+	BundleID            string                    `json:"bundle_id"`
+	Environment         string                    `json:"environment,omitempty"`
+	Kind                string                    `json:"kind"`
+	Overrides           *overrides.BundleSnapshot `json:"overrides,omitempty"`
+	Context             map[string]any            `json:"context,omitempty"`
+	Rules               []RuleMatch               `json:"rules,omitempty"`
+	Flag                *FlagDecision             `json:"flag,omitempty"`
+	Assignment          *FlagAssignment           `json:"assignment,omitempty"`
+	Strategy            *StrategyDecision         `json:"strategy,omitempty"`
+	Expert              *ExpertDecision           `json:"expert,omitempty"`
+	Override            *OverrideChange           `json:"override,omitempty"`
+	Bundle              *BundleChange             `json:"bundle,omitempty"`
+	Arbitrace           []govern.ArbitraceStep    `json:"arbitrace,omitempty"`
 }
 
 // Sink persists governance decisions.

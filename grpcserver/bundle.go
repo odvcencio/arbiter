@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"time"
 
 	arbiter "m31labs.dev/arbiter"
+	artifact "m31labs.dev/arbiter/bundle"
 	"m31labs.dev/arbiter/expert"
 	"m31labs.dev/arbiter/flags"
+	"m31labs.dev/arbiter/internal/atomicfile"
 )
 
 type bundleEventType string
@@ -45,14 +46,20 @@ type Bundle struct {
 	ExpertRuleCount int
 	FlagCount       int
 	StrategyCount   int
+	ruleProgram     *arbiter.Program
+	rulesArtifact   []byte
+	rulesDigest     string
+	pinnedRules     bool
 }
 
 type bundleRecord struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Checksum  string    `json:"checksum"`
-	Source    []byte    `json:"source"`
-	Published time.Time `json:"published"`
+	ID            string    `json:"id"`
+	Name          string    `json:"name"`
+	Checksum      string    `json:"checksum"`
+	Source        []byte    `json:"source"`
+	Published     time.Time `json:"published"`
+	RulesArtifact []byte    `json:"rules_artifact,omitempty"`
+	RulesDigest   string    `json:"rules_artifact_sha256,omitempty"`
 }
 
 type registrySnapshot struct {
@@ -177,17 +184,24 @@ func (t *persistenceTracker) RecordError(at time.Time, err error) {
 
 // BuildBundle compiles one bundle payload without mutating a registry.
 func BuildBundle(name string, source []byte, published time.Time) (*Bundle, error) {
+	return BuildBundleWithRulesArtifact(name, source, published, nil, "")
+}
+
+// BuildBundleWithRulesArtifact compiles source metadata and preserves supplied compiled rules.
+func BuildBundleWithRulesArtifact(name string, source []byte, published time.Time, rules []byte, digest string) (*Bundle, error) {
 	if published.IsZero() {
 		published = time.Now().UTC()
 	} else {
 		published = published.UTC()
 	}
 	return compileBundleRecord(bundleRecord{
-		ID:        bundleIdentity(name, source),
-		Name:      name,
-		Checksum:  sourceChecksum(source),
-		Source:    append([]byte(nil), source...),
-		Published: published,
+		ID:            bundleIdentity(name, source),
+		Name:          name,
+		Checksum:      sourceChecksum(source),
+		Source:        append([]byte(nil), source...),
+		Published:     published,
+		RulesArtifact: append([]byte(nil), rules...),
+		RulesDigest:   digest,
 	})
 }
 
@@ -406,7 +420,7 @@ func (r *Registry) Install(bundle *Bundle, activate bool) (*Bundle, error) {
 func (r *Registry) installLocked(bundle *Bundle, activate bool) (*Bundle, bool, bool, error) {
 	stored, exists := r.bundles[bundle.ID]
 	var added, active *Bundle
-	if !exists {
+	if !exists || (bundle.pinnedRules && bundle.rulesDigest != stored.rulesDigest) {
 		stored = bundle
 		added = bundle
 	}
@@ -602,7 +616,15 @@ func (r *Registry) persistChangeLocked(added, active *Bundle) error {
 	}
 	snapshot := r.snapshotLocked()
 	if added != nil {
-		snapshot.Bundles = append(snapshot.Bundles, recordFromBundle(added))
+		record := recordFromBundle(added)
+		index := slices.IndexFunc(snapshot.Bundles, func(existing bundleRecord) bool {
+			return existing.ID == record.ID
+		})
+		if index >= 0 {
+			snapshot.Bundles[index] = record
+		} else {
+			snapshot.Bundles = append(snapshot.Bundles, record)
+		}
 		snapshot.History[added.Name] = appendBundleID(snapshot.History[added.Name], added.ID)
 	}
 	if active != nil {
@@ -646,11 +668,13 @@ func (r *Registry) snapshotLocked() registrySnapshot {
 
 func recordFromBundle(bundle *Bundle) bundleRecord {
 	return bundleRecord{
-		ID:        bundle.ID,
-		Name:      bundle.Name,
-		Checksum:  bundle.Checksum,
-		Source:    bundle.Source,
-		Published: bundle.Published,
+		ID:            bundle.ID,
+		Name:          bundle.Name,
+		Checksum:      bundle.Checksum,
+		Source:        bundle.Source,
+		Published:     bundle.Published,
+		RulesArtifact: bundle.rulesArtifact,
+		RulesDigest:   bundle.rulesDigest,
 	}
 }
 
@@ -667,12 +691,13 @@ func readRegistrySnapshot(path string) (*registrySnapshot, map[string]*Bundle, e
 		return nil, nil, err
 	}
 	bundles := make(map[string]*Bundle, len(snapshot.Bundles))
-	for _, record := range snapshot.Bundles {
+	for i, record := range snapshot.Bundles {
 		bundle, err := compileBundleRecord(record)
 		if err != nil {
 			return nil, nil, fmt.Errorf("load bundle %s: %w", record.ID, err)
 		}
 		bundles[bundle.ID] = bundle
+		snapshot.Bundles[i] = recordFromBundle(bundle)
 	}
 	if snapshot.History == nil {
 		snapshot.History = make(map[string][]string)
@@ -684,6 +709,9 @@ func readRegistrySnapshot(path string) (*registrySnapshot, map[string]*Bundle, e
 }
 
 func compileBundleRecord(record bundleRecord) (*Bundle, error) {
+	if record.ID != bundleIdentity(record.Name, record.Source) || record.Checksum != sourceChecksum(record.Source) {
+		return nil, fmt.Errorf("bundle source identity or checksum mismatch")
+	}
 	parsed, err := arbiter.ParseSource(record.Source)
 	if err != nil {
 		return nil, fmt.Errorf("parse bundle: %w", err)
@@ -700,6 +728,20 @@ func compileBundleRecord(record bundleRecord) (*Bundle, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compile expert rules: %w", err)
 	}
+	rules := &arbiter.Program{Ruleset: compiled.Ruleset, Segments: compiled.Segments}
+	artifactBytes := record.RulesArtifact
+	if len(artifactBytes) == 0 {
+		artifactBytes, err = artifact.MarshalRulesArtifact(rules)
+	} else {
+		rules, err = artifact.UnmarshalRulesArtifact(artifactBytes)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rules artifact: %w", err)
+	}
+	digest := artifact.RulesArtifactDigest(artifactBytes)
+	if record.RulesDigest != "" && record.RulesDigest != digest {
+		return nil, fmt.Errorf("rules artifact checksum mismatch")
+	}
 	return &Bundle{
 		ID:              record.ID,
 		Name:            record.Name,
@@ -709,7 +751,11 @@ func compileBundleRecord(record bundleRecord) (*Bundle, error) {
 		Compiled:        compiled,
 		Expert:          expertProgram,
 		Flags:           flagSet,
-		RuleCount:       len(compiled.Ruleset.Rules),
+		RuleCount:       len(rules.Ruleset.Rules),
+		ruleProgram:     rules,
+		rulesArtifact:   artifactBytes,
+		rulesDigest:     digest,
+		pinnedRules:     len(record.RulesArtifact) != 0,
 		ExpertRuleCount: len(expertProgram.Rules()),
 		FlagCount:       flagSet.Count(),
 		StrategyCount:   compiled.Strategies.Count(),
@@ -731,29 +777,5 @@ func saveRegistrySnapshot(path string, snapshot registrySnapshot) error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(dir, ".registry-*.json")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	defer file.Close()
-	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-		if err := file.Chmod(info.Mode().Perm()); err != nil {
-			return err
-		}
-	}
-	if _, err := file.Write(data); err != nil {
-		return err
-	}
-	if err := file.Sync(); err != nil {
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
+	return atomicfile.Write(path, data, 0o600)
 }

@@ -384,18 +384,19 @@ func (x *PublishBundleResponse) GetStrategyCount() uint32 {
 }
 
 type BundleSummary struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	BundleId        string                 `protobuf:"bytes,1,opt,name=bundle_id,json=bundleId,proto3" json:"bundle_id,omitempty"`
-	Name            string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Checksum        string                 `protobuf:"bytes,3,opt,name=checksum,proto3" json:"checksum,omitempty"`
-	PublishedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=published_at,json=publishedAt,proto3" json:"published_at,omitempty"`
-	RuleCount       uint32                 `protobuf:"varint,5,opt,name=rule_count,json=ruleCount,proto3" json:"rule_count,omitempty"`
-	FlagCount       uint32                 `protobuf:"varint,6,opt,name=flag_count,json=flagCount,proto3" json:"flag_count,omitempty"`
-	ExpertRuleCount uint32                 `protobuf:"varint,7,opt,name=expert_rule_count,json=expertRuleCount,proto3" json:"expert_rule_count,omitempty"`
-	Active          bool                   `protobuf:"varint,8,opt,name=active,proto3" json:"active,omitempty"`
-	StrategyCount   uint32                 `protobuf:"varint,9,opt,name=strategy_count,json=strategyCount,proto3" json:"strategy_count,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	BundleId            string                 `protobuf:"bytes,1,opt,name=bundle_id,json=bundleId,proto3" json:"bundle_id,omitempty"`
+	Name                string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Checksum            string                 `protobuf:"bytes,3,opt,name=checksum,proto3" json:"checksum,omitempty"`
+	PublishedAt         *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=published_at,json=publishedAt,proto3" json:"published_at,omitempty"`
+	RuleCount           uint32                 `protobuf:"varint,5,opt,name=rule_count,json=ruleCount,proto3" json:"rule_count,omitempty"`
+	FlagCount           uint32                 `protobuf:"varint,6,opt,name=flag_count,json=flagCount,proto3" json:"flag_count,omitempty"`
+	ExpertRuleCount     uint32                 `protobuf:"varint,7,opt,name=expert_rule_count,json=expertRuleCount,proto3" json:"expert_rule_count,omitempty"`
+	Active              bool                   `protobuf:"varint,8,opt,name=active,proto3" json:"active,omitempty"`
+	StrategyCount       uint32                 `protobuf:"varint,9,opt,name=strategy_count,json=strategyCount,proto3" json:"strategy_count,omitempty"`
+	RulesArtifactSha256 string                 `protobuf:"bytes,10,opt,name=rules_artifact_sha256,json=rulesArtifactSha256,proto3" json:"rules_artifact_sha256,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *BundleSummary) Reset() {
@@ -489,6 +490,13 @@ func (x *BundleSummary) GetStrategyCount() uint32 {
 		return x.StrategyCount
 	}
 	return 0
+}
+
+func (x *BundleSummary) GetRulesArtifactSha256() string {
+	if x != nil {
+		return x.RulesArtifactSha256
+	}
+	return ""
 }
 
 type ListBundlesRequest struct {
@@ -827,6 +835,7 @@ type GetBundleResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Bundle        *BundleSummary         `protobuf:"bytes,1,opt,name=bundle,proto3" json:"bundle,omitempty"`
 	Source        []byte                 `protobuf:"bytes,2,opt,name=source,proto3" json:"source,omitempty"`
+	RulesArtifact []byte                 `protobuf:"bytes,3,opt,name=rules_artifact,json=rulesArtifact,proto3" json:"rules_artifact,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -871,6 +880,13 @@ func (x *GetBundleResponse) GetBundle() *BundleSummary {
 func (x *GetBundleResponse) GetSource() []byte {
 	if x != nil {
 		return x.Source
+	}
+	return nil
+}
+
+func (x *GetBundleResponse) GetRulesArtifact() []byte {
+	if x != nil {
+		return x.RulesArtifact
 	}
 	return nil
 }
@@ -934,6 +950,7 @@ type BundleEvent struct {
 	Bundle           *BundleSummary         `protobuf:"bytes,3,opt,name=bundle,proto3" json:"bundle,omitempty"`
 	Source           []byte                 `protobuf:"bytes,4,opt,name=source,proto3" json:"source,omitempty"`
 	PreviousBundleId string                 `protobuf:"bytes,5,opt,name=previous_bundle_id,json=previousBundleId,proto3" json:"previous_bundle_id,omitempty"`
+	RulesArtifact    []byte                 `protobuf:"bytes,6,opt,name=rules_artifact,json=rulesArtifact,proto3" json:"rules_artifact,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -1001,6 +1018,13 @@ func (x *BundleEvent) GetPreviousBundleId() string {
 		return x.PreviousBundleId
 	}
 	return ""
+}
+
+func (x *BundleEvent) GetRulesArtifact() []byte {
+	if x != nil {
+		return x.RulesArtifact
+	}
+	return nil
 }
 
 type GetOverridesRequest struct {
@@ -6821,7 +6845,7 @@ const file_arbiter_v1_service_proto_rawDesc = "" +
 	"flag_count\x18\x04 \x01(\rR\tflagCount\x12=\n" +
 	"\fpublished_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\vpublishedAt\x12*\n" +
 	"\x11expert_rule_count\x18\x06 \x01(\rR\x0fexpertRuleCount\x12%\n" +
-	"\x0estrategy_count\x18\a \x01(\rR\rstrategyCount\"\xc4\x02\n" +
+	"\x0estrategy_count\x18\a \x01(\rR\rstrategyCount\"\xf8\x02\n" +
 	"\rBundleSummary\x12\x1b\n" +
 	"\tbundle_id\x18\x01 \x01(\tR\bbundleId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x1a\n" +
@@ -6833,7 +6857,9 @@ const file_arbiter_v1_service_proto_rawDesc = "" +
 	"flag_count\x18\x06 \x01(\rR\tflagCount\x12*\n" +
 	"\x11expert_rule_count\x18\a \x01(\rR\x0fexpertRuleCount\x12\x16\n" +
 	"\x06active\x18\b \x01(\bR\x06active\x12%\n" +
-	"\x0estrategy_count\x18\t \x01(\rR\rstrategyCount\"(\n" +
+	"\x0estrategy_count\x18\t \x01(\rR\rstrategyCount\x122\n" +
+	"\x15rules_artifact_sha256\x18\n" +
+	" \x01(\tR\x13rulesArtifactSha256\"(\n" +
 	"\x12ListBundlesRequest\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\"J\n" +
 	"\x13ListBundlesResponse\x123\n" +
@@ -6851,20 +6877,22 @@ const file_arbiter_v1_service_proto_rawDesc = "" +
 	"\x10GetBundleRequest\x12\x1b\n" +
 	"\tbundle_id\x18\x01 \x01(\tR\bbundleId\x12\x1f\n" +
 	"\vbundle_name\x18\x02 \x01(\tR\n" +
-	"bundleName\"^\n" +
+	"bundleName\"\x85\x01\n" +
 	"\x11GetBundleResponse\x121\n" +
 	"\x06bundle\x18\x01 \x01(\v2\x19.arbiter.v1.BundleSummaryR\x06bundle\x12\x16\n" +
-	"\x06source\x18\x02 \x01(\fR\x06source\"L\n" +
+	"\x06source\x18\x02 \x01(\fR\x06source\x12%\n" +
+	"\x0erules_artifact\x18\x03 \x01(\fR\rrulesArtifact\"L\n" +
 	"\x13WatchBundlesRequest\x12\x14\n" +
 	"\x05names\x18\x01 \x03(\tR\x05names\x12\x1f\n" +
 	"\vactive_only\x18\x02 \x01(\bR\n" +
-	"activeOnly\"\xcb\x01\n" +
+	"activeOnly\"\xf2\x01\n" +
 	"\vBundleEvent\x12/\n" +
 	"\x04type\x18\x01 \x01(\x0e2\x1b.arbiter.v1.BundleEventTypeR\x04type\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x121\n" +
 	"\x06bundle\x18\x03 \x01(\v2\x19.arbiter.v1.BundleSummaryR\x06bundle\x12\x16\n" +
 	"\x06source\x18\x04 \x01(\fR\x06source\x12,\n" +
-	"\x12previous_bundle_id\x18\x05 \x01(\tR\x10previousBundleId\"S\n" +
+	"\x12previous_bundle_id\x18\x05 \x01(\tR\x10previousBundleId\x12%\n" +
+	"\x0erules_artifact\x18\x06 \x01(\fR\rrulesArtifact\"S\n" +
 	"\x13GetOverridesRequest\x12\x1b\n" +
 	"\tbundle_id\x18\x01 \x01(\tR\bbundleId\x12\x1f\n" +
 	"\vbundle_name\x18\x02 \x01(\tR\n" +
