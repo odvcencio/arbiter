@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
+	"m31labs.dev/arbiter/internal/atomicfile"
 	"m31labs.dev/arbiter/ir"
 )
 
@@ -68,11 +68,11 @@ type View interface {
 
 // BundleSnapshot is a serializable copy of one bundle's runtime overrides.
 type BundleSnapshot struct {
-	BundleID   string
-	Rules      map[string]RuleOverride
-	Flags      map[string]FlagOverride
-	FlagRules  map[string]map[int]FlagRuleOverride
-	Strategies map[string]map[string]StrategyOverride
+	BundleID   string                                 `json:"bundle_id"`
+	Rules      map[string]RuleOverride                `json:"rules,omitempty"`
+	Flags      map[string]FlagOverride                `json:"flags,omitempty"`
+	FlagRules  map[string]map[int]FlagRuleOverride    `json:"flag_rules,omitempty"`
+	Strategies map[string]map[string]StrategyOverride `json:"strategies,omitempty"`
 }
 
 // OverrideEventType describes why an override update was emitted.
@@ -253,27 +253,37 @@ func NewFileStore(path string) (*Store, error) {
 
 // UseFile enables file-backed persistence for the store.
 func (s *Store) UseFile(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if path == "" {
-		s.mu.Lock()
 		s.path = ""
-		s.mu.Unlock()
 		s.persistence.Configure(false, false, "")
 		return nil
 	}
-	s.persistence.Configure(true, true, path)
-	if err := s.loadFileIfExists(path); err != nil {
+
+	next, err := readSnapshot(path)
+	if errors.Is(err, os.ErrNotExist) {
+		next, err = s.stateLocked(), nil
+	}
+	if err == nil {
+		err = saveSnapshot(path, next)
+	}
+	if err != nil {
 		s.persistence.RecordError(time.Now().UTC(), err)
 		return err
 	}
-	s.mu.Lock()
+	s.setStateLocked(next)
 	s.path = path
-	s.mu.Unlock()
-	return s.SaveFile(path)
+	s.persistence.Configure(true, true, path)
+	s.persistence.RecordSuccess(time.Now().UTC())
+	return nil
 }
 
 // SetRule stores or clears a rule override.
 func (s *Store) SetRule(bundleID, ruleName string, ov RuleOverride) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.stageUpdateLocked()
 	changed := false
 	if ov.KillSwitch == nil && ov.Rollout == nil {
 		if rules, ok := s.rules[bundleID]; ok {
@@ -290,7 +300,7 @@ func (s *Store) SetRule(bundleID, ruleName string, ov RuleOverride) error {
 			BundleID: bundleID,
 			RuleName: ruleName,
 			Rule:     cloneRuleOverride(ov),
-		}, changed)
+		}, changed, previous)
 	}
 
 	rules := s.rules[bundleID]
@@ -304,12 +314,14 @@ func (s *Store) SetRule(bundleID, ruleName string, ov RuleOverride) error {
 		BundleID: bundleID,
 		RuleName: ruleName,
 		Rule:     cloneRuleOverride(ov),
-	}, true)
+	}, true, previous)
 }
 
 // SetFlag stores or clears a flag override.
 func (s *Store) SetFlag(bundleID, flagKey string, ov FlagOverride) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.stageUpdateLocked()
 	changed := false
 	if ov.KillSwitch == nil {
 		if flags, ok := s.flags[bundleID]; ok {
@@ -326,7 +338,7 @@ func (s *Store) SetFlag(bundleID, flagKey string, ov FlagOverride) error {
 			BundleID: bundleID,
 			FlagKey:  flagKey,
 			Flag:     cloneFlagOverride(ov),
-		}, changed)
+		}, changed, previous)
 	}
 
 	flags := s.flags[bundleID]
@@ -340,12 +352,14 @@ func (s *Store) SetFlag(bundleID, flagKey string, ov FlagOverride) error {
 		BundleID: bundleID,
 		FlagKey:  flagKey,
 		Flag:     cloneFlagOverride(ov),
-	}, true)
+	}, true, previous)
 }
 
 // SetFlagRule stores or clears a flag rule override.
 func (s *Store) SetFlagRule(bundleID, flagKey string, ruleIndex int, ov FlagRuleOverride) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.stageUpdateLocked()
 	changed := false
 	if ov.Rollout == nil {
 		if flags, ok := s.flagRules[bundleID]; ok {
@@ -368,7 +382,7 @@ func (s *Store) SetFlagRule(bundleID, flagKey string, ruleIndex int, ov FlagRule
 			FlagKey:   flagKey,
 			RuleIndex: ruleIndex,
 			FlagRule:  cloneFlagRuleOverride(ov),
-		}, changed)
+		}, changed, previous)
 	}
 
 	flags := s.flagRules[bundleID]
@@ -388,12 +402,14 @@ func (s *Store) SetFlagRule(bundleID, flagKey string, ruleIndex int, ov FlagRule
 		FlagKey:   flagKey,
 		RuleIndex: ruleIndex,
 		FlagRule:  cloneFlagRuleOverride(ov),
-	}, true)
+	}, true, previous)
 }
 
 // SetStrategy stores or clears a strategy-candidate override.
 func (s *Store) SetStrategy(bundleID, strategyName, candidateLabel string, ov StrategyOverride) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	previous := s.stageUpdateLocked()
 	changed := false
 	if ov.KillSwitch == nil && ov.Rollout == nil {
 		if strategies, ok := s.strategies[bundleID]; ok {
@@ -416,7 +432,7 @@ func (s *Store) SetStrategy(bundleID, strategyName, candidateLabel string, ov St
 			StrategyName:   strategyName,
 			CandidateLabel: candidateLabel,
 			Strategy:       cloneStrategyOverride(ov),
-		}, changed)
+		}, changed, previous)
 	}
 
 	strategies := s.strategies[bundleID]
@@ -436,7 +452,7 @@ func (s *Store) SetStrategy(bundleID, strategyName, candidateLabel string, ov St
 		StrategyName:   strategyName,
 		CandidateLabel: candidateLabel,
 		Strategy:       cloneStrategyOverride(ov),
-	}, true)
+	}, true, previous)
 }
 
 // Rule returns a rule override if present.
@@ -499,50 +515,7 @@ func (s *Store) Strategy(bundleID, strategyName, candidateLabel string) (Strateg
 func (s *Store) Snapshot() Snapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	out := Snapshot{
-		Rules:      make(map[string]map[string]RuleOverride, len(s.rules)),
-		Flags:      make(map[string]map[string]FlagOverride, len(s.flags)),
-		FlagRules:  make(map[string]map[string]map[int]FlagRuleOverride, len(s.flagRules)),
-		Strategies: make(map[string]map[string]map[string]StrategyOverride, len(s.strategies)),
-	}
-	for bundleID, rules := range s.rules {
-		cloned := make(map[string]RuleOverride, len(rules))
-		for name, ov := range rules {
-			cloned[name] = cloneRuleOverride(ov)
-		}
-		out.Rules[bundleID] = cloned
-	}
-	for bundleID, flags := range s.flags {
-		cloned := make(map[string]FlagOverride, len(flags))
-		for key, ov := range flags {
-			cloned[key] = cloneFlagOverride(ov)
-		}
-		out.Flags[bundleID] = cloned
-	}
-	for bundleID, flags := range s.flagRules {
-		clonedFlags := make(map[string]map[int]FlagRuleOverride, len(flags))
-		for key, rules := range flags {
-			clonedRules := make(map[int]FlagRuleOverride, len(rules))
-			for idx, ov := range rules {
-				clonedRules[idx] = cloneFlagRuleOverride(ov)
-			}
-			clonedFlags[key] = clonedRules
-		}
-		out.FlagRules[bundleID] = clonedFlags
-	}
-	for bundleID, strategies := range s.strategies {
-		clonedStrategies := make(map[string]map[string]StrategyOverride, len(strategies))
-		for strategyName, candidates := range strategies {
-			clonedCandidates := make(map[string]StrategyOverride, len(candidates))
-			for candidateLabel, ov := range candidates {
-				clonedCandidates[candidateLabel] = cloneStrategyOverride(ov)
-			}
-			clonedStrategies[strategyName] = clonedCandidates
-		}
-		out.Strategies[bundleID] = clonedStrategies
-	}
-	return out
+	return cloneSnapshot(s.stateLocked())
 }
 
 // SnapshotForBundle returns a deep copy of one bundle's overrides.
@@ -631,23 +604,68 @@ func (s *Store) Subscribe(bundleID string) (BundleSnapshot, <-chan OverrideEvent
 func (s *Store) Restore(snapshot Snapshot) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rules = make(map[string]map[string]RuleOverride, len(snapshot.Rules))
-	s.flags = make(map[string]map[string]FlagOverride, len(snapshot.Flags))
-	s.flagRules = make(map[string]map[string]map[int]FlagRuleOverride, len(snapshot.FlagRules))
-	s.strategies = make(map[string]map[string]map[string]StrategyOverride, len(snapshot.Strategies))
+	s.setStateLocked(cloneSnapshot(snapshot))
+}
+
+// SaveFile persists the current override snapshot to a JSON file.
+func (s *Store) SaveFile(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(path, s.stateLocked())
+}
+
+// LoadFile restores a snapshot from a JSON file.
+func (s *Store) LoadFile(path string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	snapshot, err := readSnapshot(path)
+	if err != nil {
+		return err
+	}
+	s.setStateLocked(snapshot)
+	return nil
+}
+
+func (s *Store) stateLocked() Snapshot {
+	return Snapshot{Rules: s.rules, Flags: s.flags, FlagRules: s.flagRules, Strategies: s.strategies}
+}
+
+func (s *Store) setStateLocked(snapshot Snapshot) {
+	s.rules = snapshot.Rules
+	s.flags = snapshot.Flags
+	s.flagRules = snapshot.FlagRules
+	s.strategies = snapshot.Strategies
+}
+
+// stageUpdateLocked keeps the old state available until the replacement is on disk.
+func (s *Store) stageUpdateLocked() Snapshot {
+	previous := s.stateLocked()
+	if s.path != "" {
+		s.setStateLocked(cloneSnapshot(previous))
+	}
+	return previous
+}
+
+func cloneSnapshot(snapshot Snapshot) Snapshot {
+	out := Snapshot{
+		Rules:      make(map[string]map[string]RuleOverride, len(snapshot.Rules)),
+		Flags:      make(map[string]map[string]FlagOverride, len(snapshot.Flags)),
+		FlagRules:  make(map[string]map[string]map[int]FlagRuleOverride, len(snapshot.FlagRules)),
+		Strategies: make(map[string]map[string]map[string]StrategyOverride, len(snapshot.Strategies)),
+	}
 	for bundleID, rules := range snapshot.Rules {
 		cloned := make(map[string]RuleOverride, len(rules))
 		for name, ov := range rules {
 			cloned[name] = cloneRuleOverride(ov)
 		}
-		s.rules[bundleID] = cloned
+		out.Rules[bundleID] = cloned
 	}
 	for bundleID, flags := range snapshot.Flags {
 		cloned := make(map[string]FlagOverride, len(flags))
 		for key, ov := range flags {
 			cloned[key] = cloneFlagOverride(ov)
 		}
-		s.flags[bundleID] = cloned
+		out.Flags[bundleID] = cloned
 	}
 	for bundleID, flags := range snapshot.FlagRules {
 		clonedFlags := make(map[string]map[int]FlagRuleOverride, len(flags))
@@ -658,88 +676,9 @@ func (s *Store) Restore(snapshot Snapshot) {
 			}
 			clonedFlags[key] = clonedRules
 		}
-		s.flagRules[bundleID] = clonedFlags
-	}
-	for bundleID, strategies := range snapshot.Strategies {
-		clonedStrategies := make(map[string]map[string]StrategyOverride, len(strategies))
-		for strategyName, candidates := range strategies {
-			clonedCandidates := make(map[string]StrategyOverride, len(candidates))
-			for candidateLabel, ov := range candidates {
-				clonedCandidates[candidateLabel] = cloneStrategyOverride(ov)
-			}
-			clonedStrategies[strategyName] = clonedCandidates
-		}
-		s.strategies[bundleID] = clonedStrategies
-	}
-}
-
-// SaveFile persists the current override snapshot to a JSON file.
-func (s *Store) SaveFile(path string) error {
-	snapshot := s.Snapshot()
-	data, err := json.MarshalIndent(snapshot, "", "  ")
-	if err != nil {
-		s.persistence.RecordError(time.Now().UTC(), err)
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		s.persistence.RecordError(time.Now().UTC(), err)
-		return err
-	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		s.persistence.RecordError(time.Now().UTC(), err)
-		return err
-	}
-	s.persistence.RecordSuccess(time.Now().UTC())
-	return nil
-}
-
-// LoadFile restores a snapshot from a JSON file.
-func (s *Store) LoadFile(path string) error {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var snapshot Snapshot
-	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return err
-	}
-	s.Restore(snapshot)
-	return nil
-}
-
-func (s *Store) snapshotLocked() Snapshot {
-	out := Snapshot{
-		Rules:      make(map[string]map[string]RuleOverride, len(s.rules)),
-		Flags:      make(map[string]map[string]FlagOverride, len(s.flags)),
-		FlagRules:  make(map[string]map[string]map[int]FlagRuleOverride, len(s.flagRules)),
-		Strategies: make(map[string]map[string]map[string]StrategyOverride, len(s.strategies)),
-	}
-	for bundleID, rules := range s.rules {
-		cloned := make(map[string]RuleOverride, len(rules))
-		for name, ov := range rules {
-			cloned[name] = cloneRuleOverride(ov)
-		}
-		out.Rules[bundleID] = cloned
-	}
-	for bundleID, flags := range s.flags {
-		cloned := make(map[string]FlagOverride, len(flags))
-		for key, ov := range flags {
-			cloned[key] = cloneFlagOverride(ov)
-		}
-		out.Flags[bundleID] = cloned
-	}
-	for bundleID, flags := range s.flagRules {
-		clonedFlags := make(map[string]map[int]FlagRuleOverride, len(flags))
-		for key, rules := range flags {
-			clonedRules := make(map[int]FlagRuleOverride, len(rules))
-			for idx, ov := range rules {
-				clonedRules[idx] = cloneFlagRuleOverride(ov)
-			}
-			clonedFlags[key] = clonedRules
-		}
 		out.FlagRules[bundleID] = clonedFlags
 	}
-	for bundleID, strategies := range s.strategies {
+	for bundleID, strategies := range snapshot.Strategies {
 		clonedStrategies := make(map[string]map[string]StrategyOverride, len(strategies))
 		for strategyName, candidates := range strategies {
 			clonedCandidates := make(map[string]StrategyOverride, len(candidates))
@@ -753,21 +692,28 @@ func (s *Store) snapshotLocked() Snapshot {
 	return out
 }
 
-func (s *Store) persistAndNotifyLocked(event OverrideEvent, changed bool) error {
-	path := s.path
-	snapshot := s.snapshotLocked()
-	s.mu.Unlock()
-	if path != "" {
-		if err := saveSnapshot(path, snapshot); err != nil {
-			s.persistence.RecordError(time.Now().UTC(), err)
+func (s *Store) persistAndNotifyLocked(event OverrideEvent, changed bool, previous Snapshot) error {
+	if s.path != "" {
+		if err := s.saveLocked(s.path, s.stateLocked()); err != nil {
+			s.setStateLocked(previous)
 			return err
 		}
-		s.persistence.RecordSuccess(time.Now().UTC())
 	}
 	if changed {
-		s.notify(event)
+		s.notifyLocked(event)
 	}
 	return nil
+}
+
+func (s *Store) saveLocked(path string, snapshot Snapshot) error {
+	err := saveSnapshot(path, snapshot)
+	now := time.Now().UTC()
+	if err != nil {
+		s.persistence.RecordError(now, err)
+	} else {
+		s.persistence.RecordSuccess(now)
+	}
+	return err
 }
 
 // PersistenceStatus reports the health of the store's file-backed persistence.
@@ -778,14 +724,16 @@ func (s *Store) PersistenceStatus() PersistenceStatus {
 	return s.persistence.Snapshot()
 }
 
-func (s *Store) loadFileIfExists(path string) error {
-	if err := s.LoadFile(path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
+func readSnapshot(path string) (Snapshot, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Snapshot{}, err
 	}
-	return nil
+	var snapshot Snapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return Snapshot{}, err
+	}
+	return cloneSnapshot(snapshot), nil
 }
 
 func saveSnapshot(path string, snapshot Snapshot) error {
@@ -793,10 +741,7 @@ func saveSnapshot(path string, snapshot Snapshot) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(path, data, 0o644)
+	return atomicfile.Write(path, data, 0o600)
 }
 
 func cloneRuleOverride(ov RuleOverride) RuleOverride {
@@ -882,17 +827,11 @@ func snapshotForBundleLocked(bundleID string, rules map[string]map[string]RuleOv
 	return out
 }
 
-func (s *Store) notify(event OverrideEvent) {
-	s.mu.RLock()
-	subscribers := make([]overrideSubscription, 0, len(s.subscribers))
+func (s *Store) notifyLocked(event OverrideEvent) {
 	for _, sub := range s.subscribers {
-		if sub.bundleID == event.BundleID {
-			subscribers = append(subscribers, sub)
+		if sub.bundleID != event.BundleID {
+			continue
 		}
-	}
-	s.mu.RUnlock()
-
-	for _, sub := range subscribers {
 		select {
 		case sub.ch <- event:
 			continue

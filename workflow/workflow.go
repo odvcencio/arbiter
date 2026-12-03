@@ -211,6 +211,11 @@ func (w *Workflow) AssertFact(name string, fact expert.Fact) error {
 
 // Run executes one topologically ordered workflow pass and forwards chained outcome deltas.
 func (w *Workflow) Run(ctx context.Context) (Result, error) {
+	return w.run(ctx, nil)
+}
+
+// run hands the completed pass to accept before advancing any outcome checkpoints.
+func (w *Workflow) run(ctx context.Context, accept func(Result) error) (Result, error) {
 	if w == nil {
 		return Result{}, fmt.Errorf("nil workflow")
 	}
@@ -236,8 +241,6 @@ func (w *Workflow) Run(ctx context.Context) (Result, error) {
 			return Result{}, fmt.Errorf("workflow arbiter %s run: %w", name, err)
 		}
 		delta := arb.session.DeltaSince(mark)
-		arb.session.TrimHistory(mark)
-		arb.checkpoint = arb.session.Checkpoint()
 		result.Arbiters[name] = ArbiterRun{
 			Sync:  syncSummary,
 			Delta: delta,
@@ -256,6 +259,17 @@ func (w *Workflow) Run(ctx context.Context) (Result, error) {
 			}
 			chainInputs[handler.target][name] = append(chainInputs[handler.target][name], targetFacts...)
 		}
+	}
+
+	if accept != nil {
+		if err := accept(result); err != nil {
+			return Result{}, err
+		}
+	}
+	for _, name := range w.order {
+		arb := w.arbiters[name]
+		arb.session.TrimHistory(arb.checkpoint)
+		arb.checkpoint = arb.session.Checkpoint()
 	}
 
 	return result, nil

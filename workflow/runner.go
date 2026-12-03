@@ -145,6 +145,7 @@ type Runner struct {
 	sources                  map[string]*sourceState
 	sinks                    map[string]*sinkState
 	pending                  map[string]Delivery
+	staged                   []Delivery
 	ambiguous                map[string]Delivery
 	initialBackoff           time.Duration
 	maxBackoff               time.Duration
@@ -176,9 +177,10 @@ type sinkState struct {
 }
 
 type deliveryJournalEntry struct {
-	Event    string    `json:"event"`
-	At       time.Time `json:"at"`
-	Delivery Delivery  `json:"delivery"`
+	Event      string     `json:"event"`
+	At         time.Time  `json:"at"`
+	Delivery   Delivery   `json:"delivery,omitzero"`
+	Deliveries []Delivery `json:"deliveries,omitempty"`
 }
 
 // NewRunner wraps a compiled workflow with reliable source polling and sink delivery.
@@ -306,20 +308,24 @@ func (r *Runner) Tick(ctx context.Context) (TickResult, error) {
 	}
 	r.execMu.Lock()
 	defer r.execMu.Unlock()
-	if err := r.syncSources(ctx); err != nil {
-		return TickResult{}, err
+	var workflowResult Result
+	enqueued := 0
+	// Finish handing off the previous pass before producing another batch.
+	if len(r.staged) == 0 {
+		if err := r.syncSources(ctx); err != nil {
+			return TickResult{}, err
+		}
+		r.syncArbiterEnvelopes()
+		var err error
+		workflowResult, err = r.workflow.run(ctx, func(result Result) error {
+			enqueued, err = r.stageWorkflowDeliveries(result)
+			return err
+		})
+		if err != nil {
+			return TickResult{}, err
+		}
 	}
-	r.syncArbiterEnvelopes()
-
-	workflowResult, err := r.workflow.Run(ctx)
-	if err != nil {
-		return TickResult{}, err
-	}
-
-	enqueued, err := r.enqueueWorkflowDeliveries(workflowResult)
-	if err != nil {
-		return TickResult{}, err
-	}
+	r.promoteStaged()
 	delivered, retried, err := r.deliverReady(ctx)
 	r.mu.Lock()
 	r.refreshSinkPendingCounts()
@@ -350,7 +356,7 @@ func (r *Runner) Capabilities() CapabilitySurface {
 	return cloneCapabilitySurface(r.capabilities)
 }
 
-// Drain attempts to flush pending deliveries without running a new workflow tick.
+// Drain attempts to flush staged and pending deliveries without running a new workflow tick.
 func (r *Runner) Drain(ctx context.Context) (int, int, error) {
 	if r == nil {
 		return 0, 0, nil
@@ -367,6 +373,7 @@ func (r *Runner) Drain(ctx context.Context) (int, int, error) {
 			r.mu.Unlock()
 			return drained, retried, err
 		}
+		r.promoteStaged()
 		deliveredNow, retriedNow, err := r.deliverReady(ctx)
 		drained += deliveredNow
 		retried += retriedNow
@@ -376,9 +383,13 @@ func (r *Runner) Drain(ctx context.Context) (int, int, error) {
 			r.mu.Unlock()
 			return drained, retried, err
 		}
-		if len(r.pending) == 0 {
+		if len(r.pending) == 0 && len(r.staged) == 0 {
 			r.mu.Unlock()
 			return drained, retried, nil
+		}
+		if len(r.staged) > 0 && r.hasDeliveryCapacity() {
+			r.mu.Unlock()
+			continue
 		}
 		next, ok := r.nextPendingAttemptAtLocked()
 		now := r.now().UTC()

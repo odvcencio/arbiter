@@ -383,7 +383,7 @@ expert rule QualifyLead priority 10 per_fact {
 		t.Fatalf("ReadFile: %v", err)
 	}
 	logText := string(data)
-	if !strings.Contains(logText, `"event":"queued"`) || !strings.Contains(logText, `"event":"failed"`) || !strings.Contains(logText, `"event":"delivered"`) {
+	if !strings.Contains(logText, `"event":"staged"`) || !strings.Contains(logText, `"event":"failed"`) || !strings.Contains(logText, `"event":"delivered"`) {
 		t.Fatalf("delivery log = %s", logText)
 	}
 }
@@ -479,14 +479,12 @@ func TestRunnerQueueDeliveryRespectsMaxPendingLimit(t *testing.T) {
 		maxPendingDeliveries: 1,
 	}
 
-	if err := runner.queueDelivery(Delivery{EnqueuedAt: now}); err != nil {
-		t.Fatalf("first queueDelivery: %v", err)
+	if err := runner.stageDeliveries([]Delivery{{EnqueuedAt: now}, {EnqueuedAt: now}}); err != nil {
+		t.Fatal(err)
 	}
-	if err := runner.queueDelivery(Delivery{EnqueuedAt: now}); err == nil || !strings.Contains(err.Error(), "queue full") {
-		t.Fatalf("second queueDelivery error = %v, want queue full", err)
-	}
-	if len(runner.pending) != 1 {
-		t.Fatalf("pending len = %d, want 1", len(runner.pending))
+	runner.promoteStaged()
+	if len(runner.pending) != 1 || len(runner.staged) != 1 {
+		t.Fatalf("pending = %d, staged = %d, want 1/1", len(runner.pending), len(runner.staged))
 	}
 }
 
@@ -504,11 +502,11 @@ func TestRunnerQueueDeliveryRollsBackOnJournalError(t *testing.T) {
 		deliveryLog: filepath.Join(blocker, "deliveries.jsonl"),
 	}
 
-	if err := runner.queueDelivery(Delivery{EnqueuedAt: now}); err == nil {
-		t.Fatal("expected queueDelivery to fail when journal directory cannot be created")
+	if err := runner.stageDeliveries([]Delivery{{EnqueuedAt: now}}); err == nil {
+		t.Fatal("expected stageDeliveries to fail when journal directory cannot be created")
 	}
-	if len(runner.pending) != 0 {
-		t.Fatalf("pending len = %d, want 0 after journal failure", len(runner.pending))
+	if len(runner.pending) != 0 || len(runner.staged) != 0 {
+		t.Fatalf("pending = %d, staged = %d after journal failure", len(runner.pending), len(runner.staged))
 	}
 }
 
@@ -544,7 +542,7 @@ func TestRunnerDrainRetriesPendingDeliveriesUntilBackoffExpires(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	if err := runner.queueDelivery(Delivery{
+	if err := runner.stageDeliveries([]Delivery{{
 		Handler: arbiter.ArbiterHandler{
 			Kind:   arbiter.ArbiterHandlerWebhook,
 			Target: "https://hooks.internal/drain",
@@ -554,8 +552,8 @@ func TestRunnerDrainRetriesPendingDeliveriesUntilBackoffExpires(t *testing.T) {
 			Name: "Qualified",
 		},
 		EnqueuedAt: now,
-	}); err != nil {
-		t.Fatalf("queueDelivery: %v", err)
+	}}); err != nil {
+		t.Fatalf("stageDeliveries: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -606,7 +604,7 @@ func TestRunnerDrainKeepsSinkSnapshotsReadableDuringBackoffWait(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	if err := runner.queueDelivery(Delivery{
+	if err := runner.stageDeliveries([]Delivery{{
 		Handler: arbiter.ArbiterHandler{
 			Kind:   arbiter.ArbiterHandlerWebhook,
 			Target: "https://hooks.internal/snapshot",
@@ -616,8 +614,8 @@ func TestRunnerDrainKeepsSinkSnapshotsReadableDuringBackoffWait(t *testing.T) {
 			Name: "Qualified",
 		},
 		EnqueuedAt: now,
-	}); err != nil {
-		t.Fatalf("queueDelivery: %v", err)
+	}}); err != nil {
+		t.Fatalf("stageDeliveries: %v", err)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -1583,4 +1581,73 @@ func findHandlerCapability(items []HandlerCapability, kind string) *HandlerCapab
 		}
 	}
 	return nil
+}
+
+func TestRunnerRestoresStagedDeliveriesBeyondQueueCapacity(t *testing.T) {
+	source := []byte(`
+arbiter sales {
+    poll 1s
+    source https://feed.internal/facts
+    on Qualified webhook https://hooks.internal/a
+    on Qualified webhook https://hooks.internal/b
+}
+expert rule QualifyLead per_fact {
+    when { any lead in facts.Lead { lead.score >= 90 } }
+    then emit Qualified { key: lead.key }
+}
+`)
+	workflow, err := Compile(source, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var delivered []Delivery
+	options := RunnerOptions{
+		DeliveryLog:          filepath.Join(t.TempDir(), "deliveries.jsonl"),
+		MaxPendingDeliveries: 1,
+		Loader: func(context.Context, string) ([]expert.Fact, error) {
+			return []expert.Fact{{Type: "Lead", Key: "lead-1", Fields: map[string]any{"score": float64(95)}}}, nil
+		},
+		Handlers: map[arbiter.ArbiterHandlerKind]OutcomeHandler{
+			arbiter.ArbiterHandlerWebhook: OutcomeHandlerFunc(func(_ context.Context, d Delivery) error {
+				delivered = append(delivered, d)
+				return nil
+			}),
+		},
+	}
+	runner, err := NewRunner(workflow, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := runner.Tick(context.Background())
+	if err != nil || first.Enqueued != 2 || first.Delivered != 1 {
+		t.Fatalf("first Tick = %+v, %v; want 2 staged and 1 delivered", first, err)
+	}
+	secondID := runner.staged[0].ID
+	if err := runner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// A partial tail is possible if the process died while appending an entry.
+	file, err := os.OpenFile(options.DeliveryLog, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString(`{"event":"stage`); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := NewRunner(workflow, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	count, _, err := restored.Drain(context.Background())
+	if err != nil || count != 1 || len(delivered) != 2 {
+		t.Fatalf("Drain = %d, %v; all deliveries = %+v", count, err, delivered)
+	}
+	if delivered[0].Handler.Target != "https://hooks.internal/a" ||
+		delivered[1].Handler.Target != "https://hooks.internal/b" || delivered[1].ID != secondID {
+		t.Fatalf("delivery order or ID changed: %+v", delivered)
+	}
 }

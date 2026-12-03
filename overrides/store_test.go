@@ -348,3 +348,42 @@ func mustRecvOverrideEvent(t *testing.T, events <-chan OverrideEvent) OverrideEv
 		return OverrideEvent{}
 	}
 }
+
+func TestStoreFailedWriteLeavesLiveAndPersistedOverridesUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "overrides.json")
+	s, err := NewFileStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled := true
+	if err := s.SetRule("bundle", "original", RuleOverride{KillSwitch: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	// Force the next file write to fail portably, without depending on permissions.
+	if err := os.Rename(path, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, watch, cancel := s.Subscribe("bundle")
+	defer cancel()
+	if err := s.SetRule("bundle", "new", RuleOverride{KillSwitch: &enabled}); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+	afterRestart, err := NewFileStore(path + ".previous")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, live := s.Rule("bundle", "new")
+	_, restored := afterRestart.Rule("bundle", "new")
+	select {
+	case event := <-watch:
+		t.Fatalf("unexpected watch event: %v", event)
+	default:
+	}
+	if live || restored {
+		t.Errorf("failed mutation should remain unapplied, live=%v after restart=%v", live, restored)
+	}
+}

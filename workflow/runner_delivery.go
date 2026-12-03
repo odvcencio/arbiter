@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -28,17 +30,62 @@ type deliveryAttemptResult struct {
 	err       error
 }
 
-func (r *Runner) enqueueWorkflowDeliveries(result Result) (int, error) {
-	enqueued := 0
+func (r *Runner) stageWorkflowDeliveries(result Result) (int, error) {
 	now := r.now().UTC()
-	for arbiterName, run := range result.Arbiters {
-		count, err := r.enqueueArbiterDeliveries(arbiterName, run.Delta.Outcomes, now)
-		if err != nil {
-			return enqueued, err
+	var deliveries []Delivery
+	for _, name := range result.Order {
+		for _, handler := range r.dispatchers[name] {
+			for _, outcome := range result.Arbiters[name].Delta.Outcomes {
+				matched, err := handlerMatchesOutcome(name, handler, outcome)
+				if err != nil {
+					return 0, err
+				}
+				if matched {
+					deliveries = append(deliveries, newDelivery(now, name, handler, outcome))
+				}
+			}
 		}
-		enqueued += count
 	}
-	return enqueued, nil
+	if err := r.stageDeliveries(deliveries); err != nil {
+		return 0, err
+	}
+	return len(deliveries), nil
+}
+
+func (r *Runner) stageDeliveries(deliveries []Delivery) error {
+	if len(deliveries) == 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range deliveries {
+		deliveries[i].ID = r.nextDeliveryID(deliveries[i].EnqueuedAt)
+	}
+	entry := deliveryJournalEntry{Event: "staged", At: r.now().UTC(), Deliveries: deliveries}
+	if err := r.appendJournalEntry(entry); err != nil {
+		return err
+	}
+	r.staged = append(r.staged, deliveries...)
+	r.refreshSinkPendingCounts()
+	return nil
+}
+
+func (r *Runner) hasDeliveryCapacity() bool {
+	return r.maxPendingDeliveries <= 0 || len(r.pending) < r.maxPendingDeliveries
+}
+
+func (r *Runner) promoteStaged() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(r.staged) > 0 && r.hasDeliveryCapacity() {
+		delivery := r.staged[0]
+		r.staged[0] = Delivery{}
+		r.staged = r.staged[1:]
+		r.pending[delivery.ID] = delivery
+	}
+	if len(r.staged) == 0 {
+		r.staged = nil
+	}
 }
 
 func (r *Runner) deliverReady(ctx context.Context) (delivered int, retried int, err error) {
@@ -126,36 +173,6 @@ func (r *Runner) processDeliveryGroup(ctx context.Context, group deliveryAttempt
 	return result
 }
 
-func (r *Runner) enqueueArbiterDeliveries(arbiterName string, outcomes []expert.Outcome, now time.Time) (int, error) {
-	enqueued := 0
-	for _, handler := range r.dispatchers[arbiterName] {
-		count, err := r.enqueueHandlerDeliveries(arbiterName, handler, outcomes, now)
-		if err != nil {
-			return enqueued, err
-		}
-		enqueued += count
-	}
-	return enqueued, nil
-}
-
-func (r *Runner) enqueueHandlerDeliveries(arbiterName string, handler compiledDispatchHandler, outcomes []expert.Outcome, now time.Time) (int, error) {
-	enqueued := 0
-	for _, outcome := range outcomes {
-		matched, err := handlerMatchesOutcome(arbiterName, handler, outcome)
-		if err != nil {
-			return enqueued, err
-		}
-		if !matched {
-			continue
-		}
-		if err := r.queueDelivery(newDelivery(now, arbiterName, handler, outcome)); err != nil {
-			return enqueued, err
-		}
-		enqueued++
-	}
-	return enqueued, nil
-}
-
 func handlerMatchesOutcome(arbiterName string, handler compiledDispatchHandler, outcome expert.Outcome) (bool, error) {
 	if handler.spec.Outcome != "*" && handler.spec.Outcome != outcome.Name {
 		return false, nil
@@ -183,26 +200,6 @@ func newDelivery(now time.Time, arbiterName string, handler compiledDispatchHand
 		delivery.Worker = handler.worker.Name
 	}
 	return delivery
-}
-
-func (r *Runner) queueDelivery(delivery Delivery) error {
-	r.mu.Lock()
-	if r.maxPendingDeliveries > 0 && len(r.pending) >= r.maxPendingDeliveries {
-		r.mu.Unlock()
-		return fmt.Errorf("workflow pending delivery queue full: limit %d", r.maxPendingDeliveries)
-	}
-	delivery.ID = r.nextDeliveryID(delivery.EnqueuedAt)
-	r.pending[delivery.ID] = delivery
-	r.adjustSinkPendingLocked(delivery.HandlerKey, 1)
-	r.mu.Unlock()
-	if err := r.appendJournal("queued", delivery); err != nil {
-		r.mu.Lock()
-		delete(r.pending, delivery.ID)
-		r.adjustSinkPendingLocked(delivery.HandlerKey, -1)
-		r.mu.Unlock()
-		return err
-	}
-	return nil
 }
 
 func (r *Runner) pendingDeliveryIDs() []string {
@@ -261,6 +258,10 @@ func (r *Runner) recordDeliveryFailure(id string, delivery Delivery, now time.Ti
 	delivery.Attempt++
 	delivery.LastError = err.Error()
 	delivery.NextAttemptAt = now.Add(deliveryBackoff(delivery.Attempt, r.initialBackoff, r.maxBackoff))
+	if err := r.appendJournal("failed", delivery); err != nil {
+		r.markDeliveryAmbiguous(delivery, err)
+		return err
+	}
 	r.mu.Lock()
 	r.pending[id] = delivery
 	if delivery.Worker != "" {
@@ -274,10 +275,14 @@ func (r *Runner) recordDeliveryFailure(id string, delivery Delivery, now time.Ti
 		state.NextRetryAt = delivery.NextAttemptAt
 	}
 	r.mu.Unlock()
-	return r.appendJournal("failed", delivery)
+	return nil
 }
 
 func (r *Runner) recordDeliverySuccess(id string, delivery Delivery, now time.Time) error {
+	if err := r.appendJournal("delivered", delivery); err != nil {
+		r.markDeliveryAmbiguous(delivery, err)
+		return err
+	}
 	r.mu.Lock()
 	delete(r.pending, id)
 	r.adjustSinkPendingLocked(delivery.HandlerKey, -1)
@@ -290,7 +295,18 @@ func (r *Runner) recordDeliverySuccess(id string, delivery Delivery, now time.Ti
 		state.NextRetryAt = time.Time{}
 	}
 	r.mu.Unlock()
-	return r.appendJournal("delivered", delivery)
+	return nil
+}
+
+// After a sink call, an uncommitted result must be reconciled before retry.
+func (r *Runner) markDeliveryAmbiguous(delivery Delivery, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.pending, delivery.ID)
+	delivery.LastError = err.Error()
+	r.ambiguous[delivery.ID] = delivery
+	r.adjustSinkPendingLocked(delivery.HandlerKey, -1)
+	r.adjustSinkAmbiguousLocked(delivery.HandlerKey, 1)
 }
 
 func (r *Runner) adjustSinkPendingLocked(handlerKey string, delta int) {
@@ -410,7 +426,7 @@ func (r *Runner) restorePending() error {
 	if strings.TrimSpace(r.deliveryLog) == "" {
 		return nil
 	}
-	file, err := os.Open(r.deliveryLog)
+	file, err := os.OpenFile(r.deliveryLog, os.O_RDWR, 0)
 	if os.IsNotExist(err) {
 		return nil
 	}
@@ -419,38 +435,63 @@ func (r *Runner) restorePending() error {
 	}
 	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	staged := make(map[string]Delivery)
+	var order []string
+	var offset int64
+	reader := bufio.NewReader(file)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err == io.EOF {
+			// Only newline-terminated entries were committed. A crash can leave
+			// a partial tail, which must not become part of the next append.
+			if len(line) != 0 {
+				if err := file.Truncate(offset); err != nil {
+					return fmt.Errorf("workflow delivery log truncate tail: %w", err)
+				}
+			}
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("workflow delivery log read: %w", err)
+		}
+		offset += int64(len(line))
+		if strings.TrimSpace(string(line)) == "" {
 			continue
 		}
 		var entry deliveryJournalEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+		if err := json.Unmarshal(line, &entry); err != nil {
 			return fmt.Errorf("workflow delivery log decode: %w", err)
 		}
+		id := entry.Delivery.ID
 		switch entry.Event {
+		case "staged":
+			for _, delivery := range entry.Deliveries {
+				staged[delivery.ID] = delivery
+				order = append(order, delivery.ID)
+				r.nextID++
+			}
 		case "queued", "failed":
-			r.pending[entry.Delivery.ID] = entry.Delivery
-			delete(r.ambiguous, entry.Delivery.ID)
+			delete(staged, id)
+			r.pending[id] = entry.Delivery
+			delete(r.ambiguous, id)
 		case "dispatching":
-			delete(r.pending, entry.Delivery.ID)
-			r.ambiguous[entry.Delivery.ID] = entry.Delivery
-		case "delivered":
-			delete(r.pending, entry.Delivery.ID)
-			delete(r.ambiguous, entry.Delivery.ID)
-		case "acknowledged":
-			delete(r.pending, entry.Delivery.ID)
-			delete(r.ambiguous, entry.Delivery.ID)
+			delete(staged, id)
+			delete(r.pending, id)
+			r.ambiguous[id] = entry.Delivery
+		case "delivered", "acknowledged":
+			delete(staged, id)
+			delete(r.pending, id)
+			delete(r.ambiguous, id)
 		}
-		if entry.Delivery.ID != "" {
+		if id != "" {
 			r.nextID++
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		return fmt.Errorf("workflow delivery log read: %w", err)
+	for _, id := range order {
+		if delivery, ok := staged[id]; ok {
+			r.staged = append(r.staged, delivery)
+			delete(staged, id)
+		}
 	}
 	if r.maxPendingDeliveries > 0 && len(r.pending) > r.maxPendingDeliveries {
 		return fmt.Errorf("workflow pending delivery queue full: restored %d deliveries exceeds limit %d", len(r.pending), r.maxPendingDeliveries)
@@ -459,6 +500,12 @@ func (r *Runner) restorePending() error {
 }
 
 func (r *Runner) appendJournal(event string, delivery Delivery) error {
+	return r.appendJournalEntry(deliveryJournalEntry{
+		Event: event, At: r.now().UTC(), Delivery: delivery,
+	})
+}
+
+func (r *Runner) appendJournalEntry(entry deliveryJournalEntry) error {
 	if strings.TrimSpace(r.deliveryLog) == "" {
 		return nil
 	}
@@ -473,17 +520,19 @@ func (r *Runner) appendJournal(event string, delivery Delivery) error {
 		return fmt.Errorf("workflow delivery log open: %w", err)
 	}
 	defer file.Close()
-
-	entry := deliveryJournalEntry{
-		Event:    event,
-		At:       r.now().UTC(),
-		Delivery: delivery,
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("workflow delivery log stat: %w", err)
 	}
-	if err := json.NewEncoder(file).Encode(entry); err != nil {
-		return fmt.Errorf("workflow delivery log write: %w", err)
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return fmt.Errorf("workflow delivery log encode: %w", err)
+	}
+	if _, err := file.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("workflow delivery log write: %w", errors.Join(err, file.Truncate(info.Size())))
 	}
 	if err := file.Sync(); err != nil {
-		return fmt.Errorf("workflow delivery log sync: %w", err)
+		return fmt.Errorf("workflow delivery log sync: %w", errors.Join(err, file.Truncate(info.Size())))
 	}
 	return nil
 }
@@ -499,6 +548,11 @@ func (r *Runner) refreshSinkPendingCounts() {
 		state.Ambiguous = 0
 	}
 	for _, delivery := range r.pending {
+		if state := r.sinks[delivery.HandlerKey]; state != nil {
+			state.Pending++
+		}
+	}
+	for _, delivery := range r.staged {
 		if state := r.sinks[delivery.HandlerKey]; state != nil {
 			state.Pending++
 		}
