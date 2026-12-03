@@ -34,7 +34,7 @@ GOOS=linux GOARCH=amd64 GOAMD64=v3 go build -p 4 -o "$out/parity-v3" ./cmd/arbit
 "$out/parity-v3" -dump "$out/amd64-v3.dump" > "$out/amd64-v3.txt"
 
 GOOS=js GOARCH=wasm go build -p 4 -o "$out/parity.wasm" ./cmd/arbiter-parity
-"$(go env GOROOT)/lib/wasm/go_js_wasm_exec" "$out/parity.wasm" -dump "$out/wasm.dump" > "$out/wasm.txt"
+env -u GOMAXPROCS "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" "$out/parity.wasm" -dump "$out/wasm.dump" > "$out/wasm.txt"
 
 if [[ -n ${PARITY_ARM64_HOST:-} ]]; then
     host=$PARITY_ARM64_HOST

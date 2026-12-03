@@ -679,7 +679,7 @@ impl ArbiterClient {
         name: impl Into<String>,
         source: impl Into<Vec<u8>>,
     ) -> Result<PublishBundleResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             PublishBundleRequest {
                 name: name.into(),
                 source: source.into(),
@@ -705,7 +705,7 @@ impl ArbiterClient {
         name: impl Into<String>,
         bundle_id: impl Into<String>,
     ) -> Result<ActivateBundleResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             ActivateBundleRequest {
                 name: name.into(),
                 bundle_id: bundle_id.into(),
@@ -719,7 +719,7 @@ impl ArbiterClient {
         &self,
         name: impl Into<String>,
     ) -> Result<RollbackBundleResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             RollbackBundleRequest { name: name.into() },
             |mut client, request| async move { client.rollback_bundle(request).await },
         )
@@ -925,7 +925,7 @@ impl ArbiterClient {
         envelope: JsonValue,
         facts: Vec<ExpertFact>,
     ) -> Result<StartSessionResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             StartSessionRequest {
                 bundle_id: String::new(),
                 bundle_name: bundle_name.into(),
@@ -943,7 +943,7 @@ impl ArbiterClient {
         envelope: JsonValue,
         facts: Vec<ExpertFact>,
     ) -> Result<StartSessionResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             StartSessionRequest {
                 bundle_id: bundle_id.into(),
                 bundle_name: String::new(),
@@ -960,7 +960,7 @@ impl ArbiterClient {
         session_id: impl Into<String>,
         request_id: impl Into<String>,
     ) -> Result<RunSessionResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             RunSessionRequest {
                 session_id: session_id.into(),
                 request_id: request_id.into(),
@@ -975,7 +975,7 @@ impl ArbiterClient {
         session_id: impl Into<String>,
         facts: Vec<ExpertFact>,
     ) -> Result<AssertFactsResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             AssertFactsRequest {
                 session_id: session_id.into(),
                 facts,
@@ -990,7 +990,7 @@ impl ArbiterClient {
         session_id: impl Into<String>,
         facts: Vec<FactRef>,
     ) -> Result<RetractFactsResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             RetractFactsRequest {
                 session_id: session_id.into(),
                 facts,
@@ -1017,7 +1017,7 @@ impl ArbiterClient {
         &self,
         session_id: impl Into<String>,
     ) -> Result<CloseSessionResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             CloseSessionRequest {
                 session_id: session_id.into(),
             },
@@ -1033,7 +1033,7 @@ impl ArbiterClient {
         kill_switch: Option<bool>,
         rollout: Option<u32>,
     ) -> Result<SetRuleOverrideResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             SetRuleOverrideRequest {
                 bundle_id: bundle_id.into(),
                 rule_name: rule_name.into(),
@@ -1051,7 +1051,7 @@ impl ArbiterClient {
         flag_key: impl Into<String>,
         kill_switch: Option<bool>,
     ) -> Result<SetFlagOverrideResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             SetFlagOverrideRequest {
                 bundle_id: bundle_id.into(),
                 flag_key: flag_key.into(),
@@ -1069,7 +1069,7 @@ impl ArbiterClient {
         rule_index: u32,
         rollout: Option<u32>,
     ) -> Result<SetFlagRuleOverrideResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             SetFlagRuleOverrideRequest {
                 bundle_id: bundle_id.into(),
                 flag_key: flag_key.into(),
@@ -1089,7 +1089,7 @@ impl ArbiterClient {
         kill_switch: Option<bool>,
         rollout: Option<u32>,
     ) -> Result<SetStrategyOverrideResponse, tonic::Status> {
-        self.unary_with_retry(
+        self.unary_once(
             SetStrategyOverrideRequest {
                 bundle_id: bundle_id.into(),
                 strategy_name: strategy_name.into(),
@@ -1100,6 +1100,15 @@ impl ArbiterClient {
             |mut client, request| async move { client.set_strategy_override(request).await },
         )
         .await
+    }
+
+    async fn unary_once<Req, Resp, F, Fut>(&self, request: Req, call: F) -> Result<Resp, Status>
+    where
+        F: FnOnce(ArbiterServiceClient<Channel>, Request<Req>) -> Fut,
+        Fut: Future<Output = Result<tonic::Response<Resp>, Status>>,
+    {
+        let request = self.attach_metadata(request)?;
+        Ok(call(self.inner.clone(), request).await?.into_inner())
     }
 
     async fn unary_with_retry<Req, Resp, F, Fut>(

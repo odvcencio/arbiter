@@ -1,5 +1,10 @@
 # Arbiter Python SDK
 
+The SDK retries eligible reads on transient gRPC failures. Bundle mutations,
+override updates, and expert session mutations are sent once by the SDK. If a
+mutation returns a transport error, inspect the current state before resending
+it. A rollback advances one version backward per successful call.
+
 Python client for the Arbiter gRPC API with bearer-token metadata and bounded retries on transient unary failures.
 
 ## Install

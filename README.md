@@ -586,7 +586,7 @@ service ControlService {
 
 Bundles are published once and evaluated many times. Each bundle compiles rules, expert rules, flags, and segments from a single `.arb` source or from one root file expanded through `include`. Bundles now keep per-name history and an active version, so callers can evaluate by immutable `bundle_id` or by active `bundle_name`.
 
-`GetBundle` returns the raw `.arb` source for one immutable `bundle_id` or the active bundle for one `bundle_name`. `WatchBundles` streams an initial snapshot plus `published`, `activated`, and `rolled_back` events so sidecars and local agents can keep a compiled local cache hot without polling.
+`GetBundle` returns the source and compiled rule artifact by bundle ID or active bundle name. `WatchBundles` streams the same payload with an initial snapshot and subsequent publish, activation, and rollback events. Agents validate the artifact digest and use the same compiled rules and segments as the control plane.
 
 `GetOverrides` returns the current runtime override set for one bundle, and `WatchOverrides` streams a typed snapshot followed by `rule`, `flag`, and `flag_rule` mutations keyed to immutable `bundle_id`. Override entries preserve the compatibility bool fields and also expose canonical `kill_switch_state` so operator tooling can reason about override intent directly.
 
@@ -603,14 +603,14 @@ The hosted control plane now exposes the same kind of operator surface as the ru
 
 ### Audit
 
-Every governance decision is written to a durable audit sink. The default `JSONLSink` appends one JSON object per line to a file. Implement the `audit.Sink` interface for your backend (database, event stream, object store).
+Configure an audit sink to record decisions. With `arbiter serve --audit-file decisions.jsonl`, the JSONL sink appends one event per line. Go hosts can supply an `audit.Sink` for their own storage. Use the control status endpoint to check whether audit writes are succeeding.
 
 ```go
 sink, _ := audit.NewJSONLSink("/var/log/arbiter/decisions.jsonl")
 server := grpcserver.NewServer(registry, overrides, sink)
 ```
 
-Each audit event captures the full context: matched rules, flag resolutions, expert session outcomes, governance arbitrace steps, timestamps, request IDs, and bundle IDs. Override mutations also preserve explicit `kill_switch_state`, and expert activations include their per-firing arbitrace in the audited payload.
+Stateless decision records contain the effective facts, evaluation time, bundle ID, override snapshot, result, and governance trace (arbitrace). Rule decisions also record a digest of the compiled rules and segments. Expert decisions record the session delta, with a trace for each activation.
 
 Bundle publishes, activations, rollbacks, and override mutations are also emitted as audit events.
 
@@ -620,7 +620,7 @@ Building from source requires Go 1.26.11 or newer. CI and release builds use the
 version declared in `go.mod`; keep that patched toolchain when building binaries.
 
 ```bash
-go install github.com/odvcencio/arbiter/cmd/arbiter@latest
+go install m31labs.dev/arbiter/cmd/arbiter@latest
 ```
 
 ## Editor Support
@@ -646,11 +646,13 @@ The VS Code extension ships in [editors/vscode/arbiter-language](editors/vscode/
 ### CLI
 
 ```bash
-arbiter compile rules.arb          # compile and show stats
-arbiter eval rules.arb --data '{...}'  # evaluate against data
+arbiter check rules.arb --strict
+arbiter compile rules.arb --rules-artifact rules.arbrules
+arbiter eval rules.arb --data '{"amount": 25}' --json --explain
+arbiter test rules.test.arb --coverage --threshold 80
 arbiter strategy rules.arb --name CheckoutRouting --data '{...}'
-arbiter diff current.arb candidate.arb --data-file contexts.json --key request_id
-arbiter replay candidate.arb --audit decisions.jsonl --request-id req-42
+arbiter diff rules.arbrules candidate.arb --data-file contexts.json --key request_id --fail-on-change
+arbiter replay rules.arbrules --audit decisions.jsonl --request-id req-42 --require-exact
 arbiter check rules.arb            # validate without emitting
 arbiter expert tax.arb --envelope '{...}' [--facts '[...]']
 arbiter runtime-capabilities grpcs://runtime.internal:7443 --token "$ARBITER_RUNTIME_TOKEN" --ca-file /etc/arbiter/runtime-ca.pem --json
@@ -661,9 +663,11 @@ arbiter serve --grpc 127.0.0.1:8081 --status 127.0.0.1:8082 --auth-token "$ARBIT
 arbiter-agent --upstream https://arbiter.internal:443 --upstream-token "$ARBITER_TOKEN" --bundle-name checkout --grpc 127.0.0.1:7081 --status 127.0.0.1:7082
 ```
 
-`arbiter diff` answers “what changes if I ship this ruleset?” by evaluating two governed rulesets against the same JSON context or batch and reporting added, removed, and changed matches keyed by request context.
+Use `eval --json` for a JSON object with a `matched` array. Add `--explain` for an `arbitrace` array. The CLI rejects unknown flags and missing flag values. Most commands accept both `--data VALUE` and `--data=VALUE`.
 
-`arbiter replay` answers “what would happen now?” by reading audited `kind: "rules"` JSONL events, re-evaluating the recorded contexts, and reporting outcome drift. Use `--request-id` to focus on one audited decision or `--limit` to cap the batch.
+Tests accept empty lists in inputs and exact assertions, such as `given { items: [] }` and `expect action Report { items: [] }`. Coverage reports rules and strategy candidates separately, including fallback candidates. `--threshold` applies to their combined count.
+
+`diff` compares source or compiled rule artifacts. Pass `--audit` to use recorded facts, evaluation times, and overrides. `replay` compares audited rule decisions with a supplied artifact or source. See the [policy upgrade guide](docs/policy-upgrades.md) for checks you can run before updating a compiler or activating a bundle.
 
 `arbiter-agent` is the localhost data-plane form factor. It bootstraps one or many active bundles from the upstream control plane with `GetBundle`, keeps `WatchBundles(active_only=true)` streams open, syncs runtime overrides from `GetOverrides` plus `WatchOverrides`, and serves the normal Arbiter gRPC API from its own in-memory registry and override store. Its `/status` surface now follows the same inspection pattern as the runtime: `readiness`, `issues`, `transport`, and `sync` sections up front, then the legacy flat counters and bundle snapshots behind them for compatibility. The same canonical shape is available over gRPC through `AgentService.GetAgentStatus`.
 

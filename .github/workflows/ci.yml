@@ -129,6 +129,27 @@ jobs:
       - name: Vet against latest gotreesitter
         run: go vet ./...
 
+  sdk-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python SDK dependencies
+        run: python -m pip install ./sdks/python
+      - name: Install protoc for Rust
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Exercise all SDKs against the Go server
+        run: sdks/smoke.sh
+
   container:
     runs-on: ubuntu-latest
     timeout-minutes: 15

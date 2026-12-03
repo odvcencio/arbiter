@@ -263,15 +263,52 @@ function maybeRequireCompatibleOperator(source, options = {}) {
   return source;
 }
 
+const protoValueKinds = new Set([
+  "nullValue", "numberValue", "stringValue", "boolValue", "structValue", "listValue",
+]);
+
+function toProtoValue(value) {
+  if (value === null) return { nullValue: 0 };
+  if (typeof value === "boolean") return { boolValue: value };
+  if (typeof value === "number" && Number.isFinite(value)) return { numberValue: value };
+  if (typeof value === "string") return { stringValue: value };
+  if (Array.isArray(value)) return { listValue: { values: value.map(toProtoValue) } };
+  if (isPlainObject(value)) return { structValue: encodeProtoStruct(value) };
+  throw new TypeError("expected a JSON-compatible Protobuf Struct value");
+}
+
+function encodeProtoStruct(value) {
+  return { fields: Object.fromEntries(Object.entries(value).map(([key, item]) => [key, toProtoValue(item)])) };
+}
+
+function toProtoStruct(value) {
+  if (value === undefined || value === null) return undefined;
+  if (!isPlainObject(value)) throw new TypeError("expected a Protobuf Struct object");
+  // Older callers may already send the proto-loader representation.
+  if (Object.keys(value).length === 1 && isPlainObject(value.fields)) {
+    const fields = Object.values(value.fields);
+    if (fields.length > 0 && fields.every(item => isPlainObject(item) &&
+      Object.keys(item).filter(key => protoValueKinds.has(key)).length === 1 &&
+      Object.keys(item).every(key => key === "kind" || protoValueKinds.has(key)))) {
+      return value;
+    }
+  }
+  return encodeProtoStruct(value);
+}
+
+function toProtoFact(fact) {
+  return { ...fact, fields: toProtoStruct(fact.fields) };
+}
+
 function toFactList(result) {
   if (result === undefined || result === null) {
     return [];
   }
   if (Array.isArray(result)) {
-    return result;
+    return result.map(toProtoFact);
   }
   if (isPlainObject(result) && Array.isArray(result.facts)) {
-    return result.facts;
+    return result.facts.map(toProtoFact);
   }
   throw new TypeError("source handler must return an array of facts or { facts }");
 }
@@ -284,8 +321,8 @@ function toWorkerResult(result) {
     throw new TypeError("worker handler must return an object with optional facts/outcomes arrays");
   }
   return {
-    facts: Array.isArray(result.facts) ? result.facts : [],
-    outcomes: Array.isArray(result.outcomes) ? result.outcomes : [],
+    facts: Array.isArray(result.facts) ? result.facts.map(toProtoFact) : [],
+    outcomes: Array.isArray(result.outcomes) ? result.outcomes.map(outcome => ({ ...outcome, params: toProtoStruct(outcome.params) })) : [],
   };
 }
 
@@ -412,9 +449,16 @@ class CapabilityServer {
   }
 }
 
+const mutationMethods = new Set([
+  "PublishBundle", "ActivateBundle", "RollbackBundle",
+  "SetRuleOverride", "SetFlagOverride", "SetFlagRuleOverride", "SetStrategyOverride",
+  "StartSession", "RunSession", "AssertFacts", "RetractFacts", "CloseSession",
+]);
+
 async function unary(client, method, request, createMetadata, retryOptions, extraMetadata) {
+  const attempts = mutationMethods.has(method) ? 1 : retryOptions.attempts;
   let backoff = retryOptions.initialBackoffMs;
-  for (let attempt = 1; attempt <= retryOptions.attempts; attempt += 1) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       return await new Promise((resolve, reject) => {
         client[method](request, createMetadata(extraMetadata), (err, response) => {
@@ -426,7 +470,7 @@ async function unary(client, method, request, createMetadata, retryOptions, extr
         });
       });
     } catch (err) {
-      if (attempt >= retryOptions.attempts || !isRetryableError(err, retryOptions)) {
+      if (attempt >= attempts || !isRetryableError(err, retryOptions)) {
         throw err;
       }
       await sleep(backoff);
@@ -493,7 +537,7 @@ class ArbiterClient {
     return unary(this.client, "EvaluateRules", {
       bundleId,
       bundleName,
-      context,
+      context: toProtoStruct(context),
       requestId,
     }, this._createMetadata, this._retry, metadata);
   }
@@ -503,7 +547,7 @@ class ArbiterClient {
       bundleId,
       bundleName,
       flagKey,
-      context,
+      context: toProtoStruct(context),
       requestId,
     }, this._createMetadata, this._retry, metadata);
   }
@@ -513,7 +557,7 @@ class ArbiterClient {
       bundleId,
       bundleName,
       strategyName,
-      context,
+      context: toProtoStruct(context),
       requestId,
     }, this._createMetadata, this._retry, metadata);
   }
@@ -522,8 +566,8 @@ class ArbiterClient {
     return unary(this.client, "StartSession", {
       bundleId,
       bundleName,
-      envelope,
-      facts,
+      envelope: toProtoStruct(envelope),
+      facts: facts.map(toProtoFact),
     }, this._createMetadata, this._retry, metadata);
   }
 
@@ -532,7 +576,7 @@ class ArbiterClient {
   }
 
   assertFacts({ sessionId, facts }, metadata = undefined) {
-    return unary(this.client, "AssertFacts", { sessionId, facts }, this._createMetadata, this._retry, metadata);
+    return unary(this.client, "AssertFacts", { sessionId, facts: facts.map(toProtoFact) }, this._createMetadata, this._retry, metadata);
   }
 
   retractFacts({ sessionId, facts }, metadata = undefined) {

@@ -1,12 +1,17 @@
 # Arbiter Node SDK
 
+The SDK retries eligible reads on transient gRPC failures. Bundle mutations,
+override updates, and expert session mutations are sent once by the SDK. If a
+mutation returns a transport error, inspect the current state before resending
+it. A rollback advances one version backward per successful call.
+
 Two ways to evaluate:
 
 - **gRPC client** (`@arbiter/sdk-node`) — talks to a hosted control plane.
 - **Local eval** (`@arbiter/sdk-node/local`) — evaluates compiled `.arb` rules
   in-process via WebAssembly, no server round-trip.
 
-The gRPC client carries bearer-token metadata and bounded retries on transient unary failures.
+The gRPC client accepts plain JavaScript objects as decision contexts and fact values. It encodes nested objects, lists, and nulls as Protobuf values. Configure bearer-token metadata through the client options.
 
 ## Local evaluation (in-process, no server)
 

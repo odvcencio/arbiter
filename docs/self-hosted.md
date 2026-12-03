@@ -70,6 +70,18 @@ The reference deployment enables:
 - per-caller rate limits
 - per-owner expert-session caps
 
+Published stateless rules and their segment code are pinned in the registry,
+and agents receive that artifact with bundle sync. Registry records created by
+older builds acquire an artifact when first loaded by a build that supports
+it. Compare decisions before upgrading that first time. See the
+[policy upgrade guide](policy-upgrades.md).
+
+Set `arbiter-runtime --delivery-log <path>` on persistent storage to preserve
+staged deliveries and retries across process restarts. The runner stages the
+whole outcome batch, then drains it through the bounded active queue. If a
+process stops while a sink call is in flight, the journal marks the delivery
+ambiguous. Check whether the sink acted before acknowledging or requeueing it.
+
 Apply the same rule to `arbiter-runtime`: protect `--grpc` with `--auth-token` / `--auth-token-file`, and use `--tls-cert`, `--tls-key`, and optionally `--tls-client-ca` when the runtime control RPC leaves localhost.
 
 If `arbiter-runtime` talks to a remote capability plugin, make that transport explicit too: prefer `grpcs://...` plus `--capability-token`, `--capability-ca-file`, and `--capability-server-name` over ambient network trust.

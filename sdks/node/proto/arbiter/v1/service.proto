@@ -73,6 +73,7 @@ message BundleSummary {
   uint32 expert_rule_count = 7;
   bool active = 8;
   uint32 strategy_count = 9;
+  string rules_artifact_sha256 = 10;
 }
 
 message ListBundlesRequest {
@@ -109,6 +110,7 @@ message GetBundleRequest {
 message GetBundleResponse {
   BundleSummary bundle = 1;
   bytes source = 2;
+  bytes rules_artifact = 3;
 }
 
 message WatchBundlesRequest {
@@ -130,6 +132,7 @@ message BundleEvent {
   BundleSummary bundle = 3;
   bytes source = 4;
   string previous_bundle_id = 5;
+  bytes rules_artifact = 6;
 }
 
 message GetOverridesRequest {
