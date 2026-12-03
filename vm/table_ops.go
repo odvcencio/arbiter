@@ -3,6 +3,7 @@ package vm
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"m31labs.dev/arbiter/bytecode"
 	"m31labs.dev/arbiter/intern"
@@ -79,9 +80,9 @@ func (vm *VM) execLookup(instrs []byte, metaIdx uint16, dc DataContext) {
 
 	// The result is the first matching row, or with "order by" the first
 	// matching row with the smallest (or largest) sort value, which is the row
-	// a stable sort puts first. When every cell of the sort column is a number,
-	// or every cell is a boolean, a linear scan finds that row without
-	// allocating. Any other column keeps the historical stable sort.
+	// a stable sort puts first. A linear scan over a column of numbers,
+	// booleans, or strings finds that row without allocating. Other column
+	// types keep the historical stable sort.
 	legacySort := sortColIdx >= 0 && !columnOrdered(table, sortColIdx)
 	best := -1
 	var matches []int
@@ -119,7 +120,7 @@ func (vm *VM) execLookup(instrs []byte, metaIdx uint16, dc DataContext) {
 		case best < 0:
 			best = i
 		case sortColIdx >= 0:
-			cmp := poolValueCompare(row[sortColIdx], table.Rows[best][sortColIdx])
+			cmp := poolValueCompare(row[sortColIdx], table.Rows[best][sortColIdx], vm.strPool)
 			if (meta.SortDesc && cmp > 0) || (!meta.SortDesc && cmp < 0) {
 				best = i
 			}
@@ -137,7 +138,7 @@ func (vm *VM) execLookup(instrs []byte, metaIdx uint16, dc DataContext) {
 			if sortColIdx >= len(rowA) || sortColIdx >= len(rowB) {
 				return false
 			}
-			cmp := poolValueCompare(rowA[sortColIdx], rowB[sortColIdx])
+			cmp := poolValueCompare(rowA[sortColIdx], rowB[sortColIdx], vm.strPool)
 			if sortDesc {
 				return cmp > 0
 			}
@@ -155,8 +156,7 @@ func (vm *VM) execLookup(instrs []byte, metaIdx uint16, dc DataContext) {
 	}
 }
 
-// columnOrdered reports whether every row has column col and all its cells
-// are numbers, or all are booleans, so poolValueCompare orders them totally.
+// columnOrdered reports whether the column's cells all have one sortable type.
 func columnOrdered(table *bytecode.CompiledTable, col int) bool {
 	var typ uint8
 	for i, row := range table.Rows {
@@ -164,7 +164,7 @@ func columnOrdered(table *bytecode.CompiledTable, col int) bool {
 			return false
 		}
 		cell := row[col]
-		if cell.Typ != intern.TypeNumber && cell.Typ != intern.TypeBool {
+		if cell.Typ != intern.TypeNumber && cell.Typ != intern.TypeBool && cell.Typ != intern.TypeString {
 			return false
 		}
 		if i == 0 {
@@ -335,7 +335,7 @@ func poolValueToAnyStatic(pv intern.PoolValue, sp *StringPool) any {
 
 // poolValueCompare compares two PoolValues for sorting.
 // Returns -1, 0, or 1.
-func poolValueCompare(a, b intern.PoolValue) int {
+func poolValueCompare(a, b intern.PoolValue, sp *StringPool) int {
 	if a.Typ == intern.TypeNumber && b.Typ == intern.TypeNumber {
 		switch {
 		case a.Num < b.Num:
@@ -354,6 +354,9 @@ func poolValueCompare(a, b intern.PoolValue) int {
 			return -1
 		}
 		return 1
+	}
+	if a.Typ == intern.TypeString && b.Typ == intern.TypeString {
+		return strings.Compare(sp.Get(a.Str), sp.Get(b.Str))
 	}
 	return 0
 }

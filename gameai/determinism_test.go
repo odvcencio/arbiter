@@ -13,11 +13,11 @@ import (
 // the same on every target (amd64, arm64, js/wasm). If a deliberate change to
 // the engine or to arena.arb moves it, update it on one target and confirm
 // the others match.
-const wantEvalDigest = 0x34fbec4a4f787df0
+const wantEvalDigest = 0x8340f9a1fc3b0c5a
 
 // TestDigestOverManyEvaluations makes 60,000 decisions over random views of
-// the toy game and folds every chosen rule, score and parameter value, and a
-// sample of rendered traces, into one digest.
+// the toy game. It folds the chosen rules, actions, fallback status, scores,
+// scalar parameters, and a sample of rendered traces into one digest.
 func TestDigestOverManyEvaluations(t *testing.T) {
 	prog, err := gameai.Load(arena.Bundle)
 	if err != nil {
@@ -65,13 +65,26 @@ func TestDigestOverManyEvaluations(t *testing.T) {
 				t.Fatal(err)
 			}
 			digest = gameai.Mix(digest, uint64(c.RuleIndex()+1))
+			digest = gameai.Mix(digest, gameai.Key(c.Action()))
+			if c.Fallback() {
+				digest = gameai.Mix(digest, 1)
+			} else {
+				digest = gameai.Mix(digest, 0)
+			}
 			digest = gameai.Mix(digest, math.Float64bits(c.Score()))
 			for _, p := range c.Params() {
 				digest = gameai.Mix(digest, gameai.Key(p.Key))
 				digest = gameai.Mix(digest, uint64(p.Value.Typ))
 				digest = gameai.Mix(digest, math.Float64bits(p.Value.Num))
-				if p.Value.Typ == vm.TypeString {
+				switch p.Value.Typ {
+				case vm.TypeString:
 					digest = gameai.Mix(digest, gameai.Key(c.Text(p.Key)))
+				case vm.TypeBool:
+					if p.Value.Bool {
+						digest = gameai.Mix(digest, 1)
+					} else {
+						digest = gameai.Mix(digest, 0)
+					}
 				}
 			}
 			if trace != nil {

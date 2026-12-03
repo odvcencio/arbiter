@@ -1,13 +1,16 @@
 package bundle_test
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	arbiter "m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/bundle"
+	"m31labs.dev/arbiter/bytecode"
 	"m31labs.dev/arbiter/ir"
 	"m31labs.dev/arbiter/vm"
 )
@@ -406,5 +409,37 @@ rule Ranked {
 	}
 	if got[1].Name == "Ranked" {
 		t.Fatal("rule name Ranked was not hashed")
+	}
+}
+
+func TestObfuscationPreservesStringIndicesOnHashCollision(t *testing.T) {
+	digest := sha256.Sum256([]byte("Hidden"))
+	name := fmt.Sprintf("%x", digest[:8])
+	source := fmt.Sprintf(`rule Hidden { when { true } then Pick { text: %q, flag: true } }`, name)
+	prog, err := arbiter.Compile([]byte(source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := bundle.MarshalObfuscated(prog.Ruleset, bundle.ObfuscateOptions{HashRuleNames: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rs, err := bundle.Unmarshal(blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := vm.NewStringPool(rs.Constants.Strings())
+	got, err := vm.EvalWithTagFilter(rs, vm.DataFromMap(nil, pool), pool, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != name || got[0].Params["text"] != name || got[0].Params["flag"] != true {
+		t.Fatalf("obfuscated bundle matched %+v, want %s with text=%s and flag=true", got, name, name)
+	}
+}
+
+func TestMarshalRejectsMissingConstantPool(t *testing.T) {
+	if _, err := bundle.Marshal(&bytecode.CompiledRuleset{}); err == nil {
+		t.Fatal("expected an error for a missing constant pool")
 	}
 }

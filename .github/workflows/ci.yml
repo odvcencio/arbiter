@@ -54,10 +54,11 @@ jobs:
       - name: Game AI runtime size (js/wasm)
         run: go test ./gameai -run '^TestWasmSize$' -v -count=1
 
-      - name: Game AI tests on js/wasm (determinism digests, zero allocations)
+      - name: Game AI and bundle tests on js/wasm
         run: |
-          export PATH="$PATH:$(go env GOROOT)/lib/wasm"
-          GOOS=js GOARCH=wasm go test ./gameai ./examples/gameai/arena -short -count=1
+          unset GOMAXPROCS
+          GOOS=js GOARCH=wasm go test -exec "$(go env GOROOT)/lib/wasm/go_js_wasm_exec" \
+            ./gameai/... ./bundle ./examples/gameai/arena -short -count=1
 
       - name: Check grammar
         run: go run ./cmd/arbiter check testdata/fraud.arb

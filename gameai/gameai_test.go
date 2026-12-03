@@ -224,6 +224,64 @@ rule R tag "act" { when { self.hp > 1 and self.mana > 2 } then Act { kind: "x" }
 	}
 }
 
+func TestBrainChecksReadsInTheirScope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+	}{
+		{"sibling rule", `
+rule Local { when { let stamina = 10
+                    stamina > 0 } then Act {} }
+rule External { when { stamina > 0 } then Act {} }`},
+		{"let initializer", `
+rule R { when { let stamina = stamina + 1
+                stamina > 0 } then Act {} }`},
+		{"fallback", `
+rule R { when { self.armed }
+         then Act { let stamina = 10
+                    score: stamina }
+         otherwise Act { score: stamina } }`},
+		{"lookup else", `
+table levels {
+    stamina: number | value: number
+    10              | 1
+}
+rule R { when { let row = lookup levels where stamina > 20 else { stamina: stamina, value: 2 }
+                row.stamina > 0 } then Act {} }`},
+		{"after aggregate", `
+rule R { when { sum(stamina for stamina in [1, 2]) < stamina } then Act {} }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := load(t, tc.source)
+			_, err := gameai.NewBrain[unit](p, []gameai.Spec{{Name: "act"}})
+			if err == nil || !strings.Contains(err.Error(), "act: stamina") {
+				t.Fatalf("err = %v, want a missing stamina error", err)
+			}
+		})
+	}
+}
+
+func TestBrainAcceptsLocalsAcrossActionParams(t *testing.T) {
+	p := load(t, `
+table levels {
+    threshold: number | value: number
+    10                | 7
+}
+rule R { when { let row = lookup levels where threshold > tick
+                any candidate in [1, 2] { candidate > 1 } }
+         then Act { let score = row.value + candidate
+                    first: score, second: score + 1 } }
+`)
+	b, err := gameai.NewBrain[unit](p, []gameai.Spec{{Name: "act"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := decision(t, b, "act").Decide(&unit{}, 0)
+	if err != nil || !c.OK() || c.Number("first") != 9 || c.Number("second") != 10 {
+		t.Fatalf("choice %q with params %v, err %v", c.Rule(), c.Params(), err)
+	}
+}
+
 func TestLoadRejectsWallClockAndGovernance(t *testing.T) {
 	for name, src := range map[string]string{
 		"window":   `rule R { active_from 2026-01-01T00:00:00Z when { true } then A {} }`,

@@ -2,6 +2,7 @@ package gameai
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -296,73 +297,89 @@ func (c Choice) Params() []vm.Param {
 	return c.m.Params
 }
 
-// contextReads lists the variable names the given rules read from the data
-// context: every OpLoadVar name in their conditions, actions and lookups,
-// minus names the rules bind themselves.
+// contextReads finds the loads that can read from the view. The VM resets
+// locals per rule and restores them when it leaves a lookup or action.
 func contextReads(rs *bytecode.CompiledRuleset, rules []int) []string {
-	type span struct{ off, n uint32 }
-	var spans []span
-	for _, i := range rules {
-		rule := rs.Rules[i]
-		spans = append(spans, span{rule.ConditionOff, rule.ConditionLen})
-		actions := []uint16{rule.ActionIdx}
-		if rule.FallbackIdx != 0 {
-			actions = append(actions, rule.FallbackIdx)
-		}
-		for _, a := range actions {
-			if int(a) >= len(rs.Actions) {
-				continue
-			}
-			for _, p := range rs.Actions[a].Params {
-				spans = append(spans, span{p.ValueOff, p.ValueLen})
+	reads := map[string]bool{}
+	activeLookup := make([]bool, len(rs.LookupMetas))
+	type binding struct {
+		name     string
+		wasLocal bool
+	}
+	var scan func(uint32, uint32, map[string]bool)
+	scan = func(off, length uint32, locals map[string]bool) {
+		end := min(uint64(off)+uint64(length), uint64(len(rs.Instructions)))
+		var loops []binding
+		for ip := uint64(off); ip+bytecode.InstrSize <= end; ip += bytecode.InstrSize {
+			op, _, arg := bytecode.DecodeInstr([bytecode.InstrSize]byte(rs.Instructions[ip:]))
+			switch op {
+			case bytecode.OpLoadVar:
+				name := rs.Constants.GetString(arg)
+				base, _, _ := strings.Cut(name, ".")
+				if name != "" && !locals[name] && !locals[base] {
+					reads[name] = true
+				}
+			case bytecode.OpSetLocal:
+				locals[rs.Constants.GetString(arg)] = true
+			case bytecode.OpIterBegin, bytecode.OpAggBegin:
+				name := rs.Constants.GetString(arg)
+				loops = append(loops, binding{name, locals[name]})
+				locals[name] = true
+			case bytecode.OpIterEnd, bytecode.OpAggEnd:
+				if len(loops) == 0 {
+					continue
+				}
+				last := loops[len(loops)-1]
+				loops = loops[:len(loops)-1]
+				// A successful quantifier can expose its captured item to
+				// the action. An aggregate always restores its binding.
+				if op == bytecode.OpAggEnd && !last.wasLocal {
+					delete(locals, last.name)
+				}
+			case bytecode.OpLookup:
+				if int(arg) >= len(rs.LookupMetas) || activeLookup[arg] {
+					continue
+				}
+				meta := rs.LookupMetas[arg]
+				if int(meta.TableIdx) >= len(rs.Tables) {
+					continue
+				}
+				activeLookup[arg] = true
+				if meta.WhereLen > 0 {
+					where := maps.Clone(locals)
+					for _, col := range rs.Tables[meta.TableIdx].Columns {
+						where[col] = true
+					}
+					scan(meta.WhereOff, meta.WhereLen, where)
+				}
+				if meta.ElseLen > 0 {
+					scan(meta.ElseOff, meta.ElseLen, maps.Clone(locals))
+				}
+				activeLookup[arg] = false
 			}
 		}
 	}
-	strs := rs.Constants.Strings()
-	loads := map[string]bool{}
-	locals := map[string]bool{}
-	seenLookup := map[uint16]bool{}
-	for len(spans) > 0 {
-		sp := spans[len(spans)-1]
-		spans = spans[:len(spans)-1]
-		end := sp.off + sp.n
-		if end > uint32(len(rs.Instructions)) {
-			end = uint32(len(rs.Instructions))
-		}
-		for ip := sp.off; ip+bytecode.InstrSize <= end; ip += bytecode.InstrSize {
-			var buf [bytecode.InstrSize]byte
-			copy(buf[:], rs.Instructions[ip:ip+bytecode.InstrSize])
-			op, _, arg := bytecode.DecodeInstr(buf)
-			name := ""
-			if int(arg) < len(strs) {
-				name = strs[arg]
+	for _, i := range rules {
+		rule := rs.Rules[i]
+		locals := map[string]bool{}
+		scan(rule.ConditionOff, rule.ConditionLen, locals)
+		for i, action := range []uint16{rule.ActionIdx, rule.FallbackIdx} {
+			if int(action) >= len(rs.Actions) || (i == 1 && action == 0) {
+				continue
 			}
-			switch op {
-			case bytecode.OpLoadVar:
-				loads[name] = true
-			case bytecode.OpSetLocal, bytecode.OpIterBegin, bytecode.OpAggBegin:
-				locals[name] = true
-			case bytecode.OpLookup:
-				if seenLookup[arg] || int(arg) >= len(rs.LookupMetas) {
-					continue
+			base := maps.Clone(locals)
+			for i, param := range rs.Actions[action].Params {
+				// The first parameter sets action lets for every parameter.
+				scope := base
+				if i != 0 {
+					scope = maps.Clone(base)
 				}
-				seenLookup[arg] = true
-				meta := rs.LookupMetas[arg]
-				spans = append(spans, span{meta.WhereOff, meta.WhereLen}, span{meta.ElseOff, meta.ElseLen})
-				if int(meta.TableIdx) < len(rs.Tables) {
-					for _, col := range rs.Tables[meta.TableIdx].Columns {
-						locals[col] = true
-					}
-				}
+				scan(param.ValueOff, param.ValueLen, scope)
 			}
 		}
 	}
 	var out []string
-	for name := range loads {
-		base, _, _ := strings.Cut(name, ".")
-		if locals[name] || locals[base] || name == "" {
-			continue
-		}
+	for name := range reads {
 		out = append(out, name)
 	}
 	sort.Strings(out)

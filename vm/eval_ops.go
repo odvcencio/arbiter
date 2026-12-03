@@ -147,21 +147,23 @@ func (vm *VM) evalComparisonOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 	case bytecode.OpNeq:
 		result = !vm.valEqual(a, b)
 	default:
-		cmp, err := vm.orderedCompare(a, b)
+		cmp, ordered, err := vm.orderedCompare(a, b)
 		if err != nil {
 			vm.setErr(err)
 			vm.push(BoolVal(false))
 			return nextInstruction(ip), true
 		}
-		switch op {
-		case bytecode.OpGt:
-			result = cmp > 0
-		case bytecode.OpGte:
-			result = cmp >= 0
-		case bytecode.OpLt:
-			result = cmp < 0
-		default:
-			result = cmp <= 0
+		if ordered {
+			switch op {
+			case bytecode.OpGt:
+				result = cmp > 0
+			case bytecode.OpGte:
+				result = cmp >= 0
+			case bytecode.OpLt:
+				result = cmp < 0
+			default:
+				result = cmp <= 0
+			}
 		}
 	}
 	if vm.trace != nil {
@@ -322,7 +324,7 @@ func (vm *VM) evalMathOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 			vm.push(NullVal())
 			break
 		}
-		vm.push(NumVal(math.Round(vm.toNum(a))))
+		vm.push(numResult(math.Round(vm.toNum(a))))
 	case bytecode.OpFloor:
 		a := vm.pop()
 		if a.Typ == TypeDecimal {
@@ -330,7 +332,7 @@ func (vm *VM) evalMathOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 			vm.push(NullVal())
 			break
 		}
-		vm.push(NumVal(math.Floor(vm.toNum(a))))
+		vm.push(numResult(math.Floor(vm.toNum(a))))
 	case bytecode.OpCeil:
 		a := vm.pop()
 		if a.Typ == TypeDecimal {
@@ -338,7 +340,7 @@ func (vm *VM) evalMathOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 			vm.push(NullVal())
 			break
 		}
-		vm.push(NumVal(math.Ceil(vm.toNum(a))))
+		vm.push(numResult(math.Ceil(vm.toNum(a))))
 	default:
 		return 0, false
 	}
@@ -409,7 +411,7 @@ func (vm *VM) evalStringOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 		var re *regexp.Regexp
 		// Fast path: use the pre-compiled regex from the ruleset when the
 		// pattern was a compile-time string literal.
-		if b.Typ == TypeString && vm.rs != nil && vm.rs.Regexes != nil {
+		if b.Typ == TypeString && b.Any == nil && vm.rs != nil {
 			re = vm.rs.Regexes[b.Str]
 		}
 		if re == nil {

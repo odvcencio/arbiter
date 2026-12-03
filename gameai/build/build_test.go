@@ -51,6 +51,27 @@ func TestCompileIsDeterministicAndLoadable(t *testing.T) {
 	}
 }
 
+func TestCompileAdvertisesSelectableTags(t *testing.T) {
+	const source = `
+tag "Move"
+tag "disabled"
+rule Move tag "Move" { when { true } then Act { kind: "walk" } }
+rule Off tag "disabled" { kill_switch on when { true } then Act {} }
+`
+	for _, keepNames := range []bool{false, true} {
+		res, err := build.Compile([]byte(source), build.Options{KeepNames: keepNames})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := gameai.NewDecider(res.Program, "Move"); err != nil {
+			t.Errorf("keepNames=%t: %v", keepNames, err)
+		}
+		if !reflect.DeepEqual(res.Tags, []string{"Move"}) {
+			t.Errorf("keepNames=%t: tags %v, want [Move]", keepNames, res.Tags)
+		}
+	}
+}
+
 func TestCompileRejectsWhatBundlesCannotCarry(t *testing.T) {
 	for name, bad := range map[string]string{
 		"strategy": `outcome O { k: string }

@@ -13,21 +13,25 @@ var runtimePackages = []string{
 	"m31labs.dev/arbiter/vm",
 	"m31labs.dev/arbiter/bundle/wire",
 	"m31labs.dev/arbiter/bytecode",
+	"m31labs.dev/arbiter/gameai/internal/wasmprobe",
 }
 
 func forbiddenRuntimeDep(dep string) bool {
-	switch {
-	case dep == "m31labs.dev/arbiter",
-		dep == "m31labs.dev/arbiter/ir",
-		dep == "m31labs.dev/arbiter/compiler",
-		dep == "m31labs.dev/arbiter/decompile",
-		dep == "m31labs.dev/arbiter/gostruct",
-		dep == "m31labs.dev/arbiter/protoschema",
-		dep == "m31labs.dev/arbiter/grammar",
-		strings.HasPrefix(dep, "m31labs.dev/arbiter/grammar/"),
-		dep == "github.com/odvcencio/gotreesitter",
-		strings.HasPrefix(dep, "github.com/odvcencio/gotreesitter/"):
+	if dep == "m31labs.dev/arbiter" {
 		return true
+	}
+	for _, pkg := range []string{
+		"m31labs.dev/arbiter/ir",
+		"m31labs.dev/arbiter/compiler",
+		"m31labs.dev/arbiter/decompile",
+		"m31labs.dev/arbiter/gostruct",
+		"m31labs.dev/arbiter/protoschema",
+		"m31labs.dev/arbiter/grammar",
+		"github.com/odvcencio/gotreesitter",
+	} {
+		if dep == pkg || strings.HasPrefix(dep, pkg+"/") {
+			return true
+		}
 	}
 	return false
 }

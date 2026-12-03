@@ -57,11 +57,17 @@ func (p *Pool) String(s string) uint16 {
 	if idx, ok := p.strIndex[s]; ok {
 		return idx
 	}
+	return p.AppendString(s)
+}
+
+// AppendString restores a serialized pool slot, even when another slot has
+// the same text. Bytecode refers to the original slot indices.
+func (p *Pool) AppendString(s string) uint16 {
 	if p.err != nil {
 		return 0
 	}
 	if len(p.strings) > maxPoolIndex {
-		p.setErr(fmt.Errorf("string pool overflow: maximum unique strings is %d", maxPoolEntries))
+		p.setErr(fmt.Errorf("string pool overflow: maximum slots is %d", maxPoolEntries))
 		return 0
 	}
 	idx := uint16(len(p.strings))
@@ -159,7 +165,7 @@ func (p *Pool) GetDecimal(idx uint16) dec.Value {
 	return p.decimals[idx]
 }
 
-// StringCount returns the number of unique interned strings.
+// StringCount returns the number of string slots in the pool.
 func (p *Pool) StringCount() int { return len(p.strings) }
 
 // NumberCount returns the number of unique interned numbers.

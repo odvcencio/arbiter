@@ -16,17 +16,16 @@ import (
 
 	"m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/bundle/wire"
+	"m31labs.dev/arbiter/bytecode"
 	"m31labs.dev/arbiter/gameai"
 )
 
 // Options controls bundle output.
 type Options struct {
 	// KeepNames keeps rule names readable, so decision traces and
-	// Choice.Rule show them. Without it rule names are replaced by hashes;
-	// action names, parameter keys and every string the rules compare or
-	// return stay readable either way. Key per-agent memory by an action
-	// parameter (such as a kind) rather than by rule name if you ship
-	// hashed bundles.
+	// Choice.Rule show them. Otherwise names used only as rule names become
+	// hashes. Tags, action names, parameter keys and values stay readable.
+	// For hashed bundles, key per-agent memory by an action parameter such as kind.
 	KeepNames bool
 }
 
@@ -39,7 +38,7 @@ type Result struct {
 	Digest string
 	// Rules is the number of rules in the bundle.
 	Rules int
-	// Tags lists the tags that select at least one rule, sorted. Each is a
+	// Tags lists the tags that select at least one active rule, sorted. Each is a
 	// decision a gameai.Spec can name.
 	Tags []string
 	// Program is the loaded bundle, ready for gameai.NewBrain.
@@ -92,7 +91,7 @@ func finish(prog *arbiter.Program, opts Options) (*Result, error) {
 		Bundle:  data,
 		Digest:  loaded.DigestHex(),
 		Rules:   len(prog.Ruleset.Rules),
-		Tags:    ruleTags(prog),
+		Tags:    ruleTags(loaded.Ruleset()),
 		Program: loaded,
 	}, nil
 }
@@ -122,13 +121,16 @@ func checkDeclarations(prog *arbiter.Program) error {
 	return nil
 }
 
-func ruleTags(prog *arbiter.Program) []string {
+func ruleTags(rs *bytecode.CompiledRuleset) []string {
 	seen := map[string]bool{}
-	if prog.IR != nil {
-		for _, rule := range prog.IR.Rules {
-			for _, tag := range rule.Tags {
-				seen[tag] = true
-			}
+	for _, rule := range rs.Rules {
+		if rule.KillSwitch.Enabled() {
+			continue
+		}
+		start := int(rule.TagOff)
+		end := min(start+int(rule.TagLen), len(rs.Tags))
+		for i := start; i < end; i++ {
+			seen[rs.Constants.GetString(rs.Tags[i])] = true
 		}
 	}
 	tags := make([]string, 0, len(seen))

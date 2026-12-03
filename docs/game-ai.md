@@ -91,10 +91,11 @@ purpose. The output is deterministic: the same source always gives the same
 bytes, so a build system can cache it. The command prints the rule count, the
 decisions (tags) it found and the SHA-256 of the bundle.
 
-`--keep-names` keeps rule names readable for traces and `Choice.Rule`. Without
-it rule names become hashes; action names, parameter keys and every string the
-rules compare or return stay readable. If you ship hashed bundles, key memory
-by an action parameter (as the arena does with `kind`), not by rule name.
+`--keep-names` keeps rule names readable for traces and `Choice.Rule`. By
+default, strings used only as rule names become hashes. Tags, action names,
+parameter keys and every string the rules compare or return stay readable.
+Key memory by an action parameter such as `kind` if you ship hashed bundles.
+Rebuild older hashed bundles if a rule name also serves as a decision tag.
 
 A Go build tool (for example a `gosx build` step) can skip the CLI and call the
 same code:
@@ -231,9 +232,10 @@ rule Hold tag "intent" {
 }
 ```
 
-The first matching row wins, or with `order by col [desc]` the first row with
-the smallest (or largest) value. `else` gives a row when none matches. A
-`let` in a `then` block is visible to every parameter. Lookups do not allocate.
+The first matching row wins. Use `order by col asc` to pick the smallest
+value or `order by col desc` to pick the largest. String columns sort
+lexicographically. `else` gives a row when none matches. A `let` in a `then`
+block is visible to every parameter.
 
 Note: before this release a `lookup` inside a `when` block compiled to broken
 bytecode, and a `then`-block `let` reached only the first parameter. Both are
@@ -300,11 +302,10 @@ What the engine guarantees:
 - **Numbers.** `number` is IEEE float64. `+ - * /` are correctly rounded on
   every target; the VM rounds every product explicitly so arm64 cannot fuse a
   multiply and add (`scripts/check-no-fma.sh` checks the build), `%` uses a
-  pure-Go `math.Mod`, and NaN results are canonicalized. Arbiter has no
-  transcendental functions, so there is no libm to differ. The opt-in integer
-  profile (`vm.NumericInteger`, SPEC section 3.7) turns any non-integer or
-  out-of-range arithmetic into an error, for games that want fixed-point
-  discipline.
+  pure-Go `math.Mod`. Basic arithmetic, aggregates, rounding and `abs` use
+  the same NaN representation. Ordered comparisons and range checks involving
+  NaN are false. The low-level VM also offers an opt-in integer profile
+  (`vm.NumericInteger`, SPEC section 3.7) for callers that need fixed-point arithmetic.
 - **Decimals.** `decimal` values are exact and deterministic but allocate on
   every operation. Use `number` in per-tick rules.
 - **Selection.** Ties and draws follow the rules above, with explicit float64

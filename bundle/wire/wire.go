@@ -24,7 +24,7 @@ var magic = [4]byte{'A', 'R', 'B', '1'}
 // ObfuscateOptions controls what gets stripped or hashed in the serialized bundle.
 type ObfuscateOptions struct {
 	// HashRuleNames replaces rule names with SHA-256 truncated hashes.
-	// The VM doesn't need human-readable rule names for evaluation.
+	// Entries shared with a tag or another runtime string are preserved.
 	HashRuleNames bool
 
 	// HashSegmentNames replaces segment names with hashes.
@@ -53,6 +53,12 @@ func Marshal(rs *bytecode.CompiledRuleset) ([]byte, error) {
 func MarshalObfuscated(rs *bytecode.CompiledRuleset, opts ObfuscateOptions) ([]byte, error) {
 	if rs == nil {
 		return nil, fmt.Errorf("nil ruleset")
+	}
+	if rs.Constants == nil {
+		return nil, fmt.Errorf("ruleset has no constant pool")
+	}
+	if err := rs.Constants.Err(); err != nil {
+		return nil, fmt.Errorf("marshal constants: %w", err)
 	}
 
 	// Build the set of string indices we must preserve (action names, param keys).
@@ -218,7 +224,7 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read string: %w", err)
 		}
-		pool.String(s)
+		pool.AppendString(s)
 	}
 	if err := pool.Err(); err != nil {
 		return nil, fmt.Errorf("unmarshal strings: %w", err)
@@ -489,10 +495,12 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 	}, nil
 }
 
-// computePreservedStrings finds string indices that must stay readable:
-// action names and param keys (the caller reads these from results).
+// computePreservedStrings finds string indices used at runtime.
 func computePreservedStrings(rs *bytecode.CompiledRuleset) map[uint16]bool {
 	keep := make(map[uint16]bool)
+	for _, tag := range rs.Tags {
+		keep[tag] = true
+	}
 	for _, a := range rs.Actions {
 		keep[a.NameIdx] = true
 		for _, p := range a.Params {

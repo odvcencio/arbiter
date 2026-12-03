@@ -692,13 +692,6 @@ func (vm *VM) fastOp(op bytecode.OpCode, flags uint8, arg uint16, dc DataContext
 			setBool(a, eq == (op == bytecode.OpEq))
 			return true
 		}
-		cmp := 0
-		switch {
-		case a.Num < b.Num:
-			cmp = -1
-		case a.Num > b.Num:
-			cmp = 1
-		}
 		var result bool
 		switch op {
 		case bytecode.OpEq:
@@ -706,13 +699,13 @@ func (vm *VM) fastOp(op bytecode.OpCode, flags uint8, arg uint16, dc DataContext
 		case bytecode.OpNeq:
 			result = a.Num != b.Num
 		case bytecode.OpGt:
-			result = cmp > 0
+			result = a.Num > b.Num
 		case bytecode.OpGte:
-			result = cmp >= 0
+			result = a.Num >= b.Num
 		case bytecode.OpLt:
-			result = cmp < 0
+			result = a.Num < b.Num
 		default:
-			result = cmp <= 0
+			result = a.Num <= b.Num
 		}
 		*b = Value{}
 		vm.sp--
@@ -1281,25 +1274,28 @@ func decimalFromValue(v Value) (dec.Value, bool) {
 	return value, ok
 }
 
-func (vm *VM) orderedCompare(a, b Value) (int, error) {
+// orderedCompare reports whether the operands have an order. NaN is unordered.
+func (vm *VM) orderedCompare(a, b Value) (cmp int, ordered bool, err error) {
 	switch {
 	case a.Typ == TypeDecimal || b.Typ == TypeDecimal:
 		left, lok := decimalFromValue(a)
 		right, rok := decimalFromValue(b)
 		if !lok || !rok {
-			return 0, fmt.Errorf("ordered comparison requires matching decimal operands")
+			return 0, false, fmt.Errorf("ordered comparison requires matching decimal operands")
 		}
-		return left.Cmp(right)
+		cmp, err := left.Cmp(right)
+		return cmp, err == nil, err
 	case a.Typ == TypeString && b.Typ == TypeString:
-		return strings.Compare(vm.toStr(a), vm.toStr(b)), nil
+		return strings.Compare(vm.toStr(a), vm.toStr(b)), true, nil
 	default:
+		x, y := vm.toNum(a), vm.toNum(b)
 		switch {
-		case vm.toNum(a) < vm.toNum(b):
-			return -1, nil
-		case vm.toNum(a) > vm.toNum(b):
-			return 1, nil
+		case x < y:
+			return -1, true, nil
+		case x > y:
+			return 1, true, nil
 		default:
-			return 0, nil
+			return 0, x == y, nil
 		}
 	}
 }
@@ -1347,11 +1343,11 @@ func (vm *VM) absValue(v Value) (Value, error) {
 		}
 		return DecimalVal(value.Abs()), nil
 	}
-	return NumVal(math.Abs(vm.toNum(v))), nil
+	return numResult(math.Abs(vm.toNum(v))), nil
 }
 
 func (vm *VM) minValue(a, b Value) (Value, error) {
-	cmp, err := vm.orderedCompare(a, b)
+	cmp, _, err := vm.orderedCompare(a, b)
 	if err != nil {
 		return NullVal(), err
 	}
@@ -1362,7 +1358,7 @@ func (vm *VM) minValue(a, b Value) (Value, error) {
 }
 
 func (vm *VM) maxValue(a, b Value) (Value, error) {
-	cmp, err := vm.orderedCompare(a, b)
+	cmp, _, err := vm.orderedCompare(a, b)
 	if err != nil {
 		return NullVal(), err
 	}
@@ -1373,17 +1369,17 @@ func (vm *VM) maxValue(a, b Value) (Value, error) {
 }
 
 func (vm *VM) betweenValues(val, low, high Value, includeLow, includeHigh bool) (bool, error) {
-	lowCmp, err := vm.orderedCompare(val, low)
+	lowCmp, lowOrdered, err := vm.orderedCompare(val, low)
 	if err != nil {
 		return false, err
 	}
-	highCmp, err := vm.orderedCompare(val, high)
+	highCmp, highOrdered, err := vm.orderedCompare(val, high)
 	if err != nil {
 		return false, err
 	}
 	lowOK := lowCmp > 0 || (includeLow && lowCmp == 0)
 	highOK := highCmp < 0 || (includeHigh && highCmp == 0)
-	return lowOK && highOK, nil
+	return lowOrdered && highOrdered && lowOK && highOK, nil
 }
 
 // localValue normalizes a value stored by a let binding. A let used to store

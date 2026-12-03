@@ -56,6 +56,7 @@ jobs:
           uname -sm > evidence/platform.txt
           if [[ "$PARITY_TARGET" == arm64 ]]; then
             test "$(uname -m)" = arm64
+            go test ./gameai/... ./bundle ./examples/gameai/arena -short -count=1 -timeout=120s
           fi
           if [[ "$PARITY_TARGET" == wasm ]]; then
             GOOS=js GOARCH=wasm go build -o evidence/parity.wasm ./cmd/arbiter-parity
