@@ -17,11 +17,12 @@ import (
 
 // Compile compiles .arb source into a Program containing all evaluation artifacts.
 func Compile(source []byte, opts ...Option) (*Program, error) {
-	parsed, err := ParseSource(source)
+	lang, tree, err := parseSourceTree(source)
 	if err != nil {
 		return nil, err
 	}
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.Lower(tree.RootNode(), source, lang)
+	tree.Release()
 	if err != nil {
 		return nil, err
 	}

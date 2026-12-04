@@ -8,11 +8,11 @@ import (
 	"strconv"
 	"strings"
 
+	gotreesitter "github.com/odvcencio/gotreesitter"
 	"m31labs.dev/arbiter/compiler"
 	"m31labs.dev/arbiter/internal/parseutil"
 	"m31labs.dev/arbiter/ir"
 	"m31labs.dev/arbiter/strategy"
-	gotreesitter "github.com/odvcencio/gotreesitter"
 )
 
 // SourceUnit is one fully expanded .arb compilation unit loaded from disk.
@@ -271,17 +271,14 @@ func LoadFileParsed(path string) (*SourceUnit, *ParsedSource, error) {
 
 // ParseSource parses raw .arb source for reuse across multiple compilation steps.
 func ParseSource(source []byte) (*ParsedSource, error) {
-	lang, root, err := parseTree(source)
+	lang, tree, err := parseSourceTree(source)
 	if err != nil {
-		return nil, err
-	}
-	if err := rejectIncludeDeclarations(root, source, lang); err != nil {
 		return nil, err
 	}
 	return &ParsedSource{
 		Source: append([]byte(nil), source...),
 		Lang:   lang,
-		Root:   root,
+		Root:   tree.RootNode(),
 	}, nil
 }
 
@@ -600,7 +597,7 @@ func (l *sourceUnitLoader) expandInto(path string, out *strings.Builder, generat
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
-	root, err := parseTreeWithLanguage(source, l.lang)
+	tree, err := parseTreeWithLanguage(source, l.lang)
 	if err != nil {
 		var cov *ir.SourceCoverageError
 		if errors.As(err, &cov) {
@@ -608,6 +605,9 @@ func (l *sourceUnitLoader) expandInto(path string, out *strings.Builder, generat
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
+
+	defer tree.Release()
+	root := tree.RootNode()
 
 	l.stackPos[path] = len(l.stack)
 	l.stack = append(l.stack, path)
@@ -691,19 +691,23 @@ func declarationLineCount(node *gotreesitter.Node, source []byte) int {
 	return strings.Count(nodeText(node, source), "\n") + 1
 }
 
-func parseTree(source []byte) (*gotreesitter.Language, *gotreesitter.Node, error) {
+func parseSourceTree(source []byte) (*gotreesitter.Language, *gotreesitter.Tree, error) {
 	lang, err := GetLanguage()
 	if err != nil {
 		return nil, nil, fmt.Errorf("get language: %w", err)
 	}
-	root, err := parseTreeWithLanguage(source, lang)
+	tree, err := parseTreeWithLanguage(source, lang)
 	if err != nil {
 		return nil, nil, err
 	}
-	return lang, root, nil
+	if err := rejectIncludeDeclarations(tree.RootNode(), source, lang); err != nil {
+		tree.Release()
+		return nil, nil, err
+	}
+	return lang, tree, nil
 }
 
-func parseTreeWithLanguage(source []byte, lang *gotreesitter.Language) (*gotreesitter.Node, error) {
+func parseTreeWithLanguage(source []byte, lang *gotreesitter.Language) (*gotreesitter.Tree, error) {
 	// Reject oversized or pathologically nested source before it reaches
 	// the parser — see source_limits.go. This is the single chokepoint for
 	// ParseSource, Compile, and include expansion.
@@ -713,26 +717,22 @@ func parseTreeWithLanguage(source []byte, lang *gotreesitter.Language) (*gotrees
 	parser := gotreesitter.NewParser(lang)
 	tree, err := parser.Parse(source)
 	if err != nil {
+		tree.Release()
 		return nil, fmt.Errorf("parse: %w", err)
 	}
 	root := tree.RootNode()
-	if root.HasError() {
-		// Recovery can wrap a whole declaration in one ERROR node, whose
-		// start says nothing about where the text went wrong. The coverage
-		// check finds the first text no token covers and reports its exact
-		// position, with the pct or negation guidance where that applies.
-		if err := ir.CheckSourceCoverage(root, source, lang); err != nil {
-			return nil, coverageDiagnostic("", err)
-		}
-		return nil, buildParseError(root, source, lang)
-	}
-	// Recovery can drop whole declarations without setting HasError. Check the
-	// original bytes here, so every path (Compile, ParseSource, CompileFile and
-	// includes) reports the same line and column.
+	// Recovery can wrap or drop whole declarations. Check token coverage
+	// first so the diagnostic points to the byte the parser could not read.
 	if err := ir.CheckSourceCoverage(root, source, lang); err != nil {
+		tree.Release()
 		return nil, coverageDiagnostic("", err)
 	}
-	return root, nil
+	if root.HasError() {
+		err := buildParseError(root, source, lang)
+		tree.Release()
+		return nil, err
+	}
+	return tree, nil
 }
 
 // coverageDiagnostic turns a source-coverage failure into a positioned
