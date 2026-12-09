@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## [1.16.0] — 2026-12-08
+
+### Added
+
+- **Pure TypeScript in-process WASM runtime.** Replaced all JavaScript, `npm`, `package-lock.json`, and `node_modules` artifacts with pure erasable TypeScript (`cmd/arbiter-wasm/arbiter.ts`, `cmd/arbiter-wasm/wasm_exec.ts`, `sdks/ts/`) that runs natively in Node, Deno, Bun, and browsers with zero npm dependencies.
+- **Full in-process Arbiter capabilities.** Exposed `check`, `compileBundle`/`loadBundle`, multi-policy named registry (`compile`/`reload`/`policyInfo`/`listPolicies`/`deletePolicy`), `evalGovernedWithTrace` (arbitrace), `evalBatch`, `allFlags`, granular live runtime overrides, expert `syncFacts`/`sessionFacts`, and `workflow.Runner.Reload` with async in-process source, sink, and worker callbacks.
+- **Dual WASM ABI host.** `cmd/arbiter-wasm/wasm_exec.ts` auto-detects and supports both standard Go `js/wasm` and TinyGo `wasi_snapshot_preview1` modules.
+
+### Changed
+
+- **Shrunk `arbiter.wasm` via TinyGo & WASM pruning.** Gated native-only dependencies (`gotreesitter/grammargen`, `gotreesitter/grammars`, `pgx/v5`, `oauth2`, `protobuf`, `net/http`, `fsnotify`, `crypto/ed25519`, `decompile`, `BurntSushi/toml`) out of `wasm` builds, switched `cmd/arbiter-wasm` to `bundle/wire` with single-parse compilation, and defaulted `sdks/ts/build-wasm.sh` to TinyGo (`-opt=1 -no-debug` + name-section strip), shrinking `arbiter.wasm` from 57 MB down to 8.8 MB raw (3.01 MiB gzip, 2.04 MiB brotli).
+
 ## [1.15.1] — 2026-12-03
 
 ### Fixed
