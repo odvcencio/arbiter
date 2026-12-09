@@ -1651,3 +1651,123 @@ expert rule QualifyLead per_fact {
 		t.Fatalf("delivery order or ID changed: %+v", delivered)
 	}
 }
+
+func TestRunnerReloadPreservesPendingDeliveriesAndSourceFacts(t *testing.T) {
+	initial := []byte(`
+arbiter sales {
+    poll 1s
+    source https://feed.internal/facts
+    on Qualified webhook https://hooks.internal/a
+}
+expert rule QualifyLead per_fact {
+    when { any lead in facts.Lead { lead.score >= 90 } }
+    then emit Qualified { key: lead.key, tier: "v1" }
+}
+`)
+	updated := []byte(`
+arbiter sales {
+    poll 1s
+    source https://feed.internal/facts
+    on Qualified webhook https://hooks.internal/a
+}
+expert rule QualifyLead per_fact {
+    when { any lead in facts.Lead { lead.score >= 80 } }
+    then emit Qualified { key: lead.key, tier: "v2" }
+}
+`)
+	invalid := []byte(`
+arbiter sales {
+    poll 1s
+    source https://feed.internal/facts
+    on Qualified slack #alerts
+}
+expert rule QualifyLead per_fact {
+    when { any lead in facts.Lead { lead.score >= 80 } }
+    then emit Qualified { key: lead.key }
+}
+`)
+
+	wf1, err := Compile(initial, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failSink := true
+	var delivered []Delivery
+	loadCalls := 0
+	runner, err := NewRunner(wf1, RunnerOptions{
+		InitialBackoff: time.Millisecond,
+		MaxBackoff:     2 * time.Millisecond,
+		SourceAttempts: 1,
+		Loader: func(context.Context, string) ([]expert.Fact, error) {
+			loadCalls++
+			if loadCalls == 1 {
+				return []expert.Fact{
+					{Type: "Lead", Key: "lead-1", Fields: map[string]any{"score": float64(95)}},
+					{Type: "Lead", Key: "lead-2", Fields: map[string]any{"score": float64(85)}},
+				}, nil
+			}
+			// Simulate temporary source outage after reload; surviving lastFacts must remain.
+			return nil, errors.New("temporary outage")
+		},
+		Handlers: map[arbiter.ArbiterHandlerKind]OutcomeHandler{
+			arbiter.ArbiterHandlerWebhook: OutcomeHandlerFunc(func(_ context.Context, d Delivery) error {
+				if failSink {
+					return errors.New("sink down")
+				}
+				delivered = append(delivered, d)
+				return nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := runner.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("first Tick: %v", err)
+	}
+	if got := first.Workflow.Arbiters["sales"].Delta.Outcomes; len(got) != 1 || got[0].Params["tier"] != "v1" {
+		t.Fatalf("first outcomes = %+v", got)
+	}
+	if first.Retried != 1 {
+		t.Fatalf("expected 1 pending retry after sink failure, got %+v", first)
+	}
+
+	// Unsupported sink kind must fail without disturbing active workflow.
+	wfInvalid, err := Compile(invalid, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Reload(wfInvalid); err == nil {
+		t.Fatal("expected Reload with unregistered slack handler to fail")
+	}
+
+	// Valid reload must keep pending v1 delivery and surviving source facts.
+	wf2, err := Compile(updated, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.Reload(wf2); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	failSink = false
+	time.Sleep(5 * time.Millisecond)
+	second, err := runner.Tick(context.Background())
+	if err != nil {
+		t.Fatalf("second Tick: %v", err)
+	}
+	if got := second.Workflow.Arbiters["sales"].Delta.Outcomes; len(got) != 2 || got[0].Params["tier"] != "v2" || got[1].Params["tier"] != "v2" {
+		t.Fatalf("second outcomes = %+v, want lead-1 and lead-2 with tier=v2 from surviving lastFacts", got)
+	}
+	if _, _, err := runner.Drain(context.Background()); err != nil {
+		t.Fatalf("Drain: %v", err)
+	}
+	if len(delivered) != 3 {
+		t.Fatalf("delivered count = %d, want 3 (preserved v1 + two v2): %+v", len(delivered), delivered)
+	}
+	if delivered[0].Outcome.Params["tier"] != "v1" || delivered[1].Outcome.Params["tier"] != "v2" || delivered[2].Outcome.Params["tier"] != "v2" {
+		t.Fatalf("unexpected delivered tiers: %+v", delivered)
+	}
+}

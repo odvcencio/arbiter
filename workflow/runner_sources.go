@@ -202,6 +202,14 @@ func (r *Runner) syncArbiterEnvelopes() {
 	sources := r.sourceStatesLocked()
 	sinks := r.sinkStatesLocked()
 	r.mu.RUnlock()
+	r.syncArbiterEnvelopesWithStates(sources, sinks)
+}
+
+func (r *Runner) syncArbiterEnvelopesLocked() {
+	r.syncArbiterEnvelopesWithStates(r.sourceStatesLocked(), r.sinkStatesLocked())
+}
+
+func (r *Runner) syncArbiterEnvelopesWithStates(sources map[string]SourceSnapshot, sinks map[string]SinkSnapshot) {
 	now := r.now().UTC()
 	for _, name := range r.workflow.order {
 		arb := r.workflow.arbiters[name]

@@ -278,6 +278,98 @@ func parallelismLimit(configured int, total int) int {
 	return configured
 }
 
+// Reload atomically replaces the runner's workflow while preserving pending,
+// staged, and ambiguous deliveries, surviving source snapshots, and working-memory
+// facts for unchanged arbiters.
+func (r *Runner) Reload(next *Workflow) error {
+	if r == nil {
+		return fmt.Errorf("nil runner")
+	}
+	if next == nil {
+		return fmt.Errorf("nil workflow")
+	}
+	r.execMu.Lock()
+	defer r.execMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workflowMu.Lock()
+	defer r.workflowMu.Unlock()
+
+	nextDispatchers, nextSinks, err := r.buildDispatchersForWorkflow(next)
+	if err != nil {
+		return err
+	}
+
+	// Retain sink snapshots for any pending/ambiguous deliveries from the prior workflow.
+	for _, d := range r.pending {
+		if _, ok := nextSinks[d.HandlerKey]; !ok {
+			if prev, exists := r.sinks[d.HandlerKey]; exists {
+				copied := *prev
+				nextSinks[d.HandlerKey] = &copied
+			}
+		}
+	}
+	for _, d := range r.ambiguous {
+		if _, ok := nextSinks[d.HandlerKey]; !ok {
+			if prev, exists := r.sinks[d.HandlerKey]; exists {
+				copied := *prev
+				nextSinks[d.HandlerKey] = &copied
+			}
+		}
+	}
+
+	nextSources := make(map[string]*sourceState, len(next.sources))
+	for target := range next.sources {
+		if prev, ok := r.sources[target]; ok && prev != nil {
+			copied := *prev
+			copied.lastFacts = cloneExpertFacts(prev.lastFacts)
+			nextSources[target] = &copied
+			if len(copied.lastFacts) > 0 {
+				if isRuntimeOwnedSourceTarget(target) {
+					if err := next.setRuntimeSourceFacts(target, copied.lastFacts); err != nil {
+						return err
+					}
+				} else {
+					if err := next.SetSourceFacts(target, copied.lastFacts); err != nil {
+						return err
+					}
+				}
+			}
+		} else {
+			nextSources[target] = &sourceState{
+				SourceSnapshot: SourceSnapshot{
+					Target: target,
+					Alias:  runtimeAlias(target),
+				},
+			}
+		}
+	}
+
+	if r.workflow != nil {
+		for _, name := range next.order {
+			newArb := next.arbiters[name]
+			oldArb := r.workflow.arbiters[name]
+			if newArb == nil || newArb.session == nil || oldArb == nil || oldArb.session == nil {
+				continue
+			}
+			oldFacts := oldArb.session.Facts()
+			if len(oldFacts) > 0 {
+				if _, err := newArb.session.SyncFacts(oldFacts); err != nil {
+					return fmt.Errorf("reload arbiter %s sync facts: %w", name, err)
+				}
+			}
+		}
+	}
+
+	r.workflow = next
+	r.dispatchers = nextDispatchers
+	r.sources = nextSources
+	r.sinks = nextSinks
+	r.refreshSinkPendingCounts()
+	r.syncArbiterEnvelopesLocked()
+	return nil
+}
+
 // Close releases any cached audit sinks.
 func (r *Runner) Close() error {
 	if r == nil {
@@ -485,8 +577,24 @@ func (r *Runner) AmbiguousDeliveries() []Delivery {
 }
 
 func (r *Runner) compileDispatchers() error {
-	for _, name := range r.workflow.order {
-		arb := r.workflow.arbiters[name]
+	dispatchers, sinks, err := r.buildDispatchersForWorkflow(r.workflow)
+	if err != nil {
+		return err
+	}
+	r.dispatchers = dispatchers
+	for key, state := range sinks {
+		if _, ok := r.sinks[key]; !ok {
+			r.sinks[key] = state
+		}
+	}
+	return nil
+}
+
+func (r *Runner) buildDispatchersForWorkflow(w *Workflow) (map[string][]compiledDispatchHandler, map[string]*sinkState, error) {
+	dispatchers := make(map[string][]compiledDispatchHandler, len(w.order))
+	sinks := make(map[string]*sinkState)
+	for _, name := range w.order {
+		arb := w.arbiters[name]
 		handlers := make([]compiledDispatchHandler, 0, len(arb.decl.Handlers))
 		for _, spec := range arb.decl.Handlers {
 			if spec.Kind == arbiter.ArbiterHandlerChain {
@@ -494,10 +602,10 @@ func (r *Runner) compileDispatchers() error {
 			}
 			filter, err := compileOutcomeFilter(spec.Where)
 			if err != nil {
-				return fmt.Errorf("workflow arbiter %s handler %s: %w", name, spec.Outcome, err)
+				return nil, nil, fmt.Errorf("workflow arbiter %s handler %s: %w", name, spec.Outcome, err)
 			}
 			if !r.supportsHandler(spec.Kind) {
-				return fmt.Errorf("workflow arbiter %s: no runtime handler registered for %s", name, spec.Kind)
+				return nil, nil, fmt.Errorf("workflow arbiter %s: no runtime handler registered for %s", name, spec.Kind)
 			}
 			handlerKey := sinkHandlerKey(spec)
 			dispatch := compiledDispatchHandler{
@@ -509,12 +617,12 @@ func (r *Runner) compileDispatchers() error {
 			sinkKind := string(spec.Kind)
 			sinkTarget := spec.Target
 			if spec.Kind == arbiter.ArbiterHandlerWorker {
-				worker, ok := r.workflow.workers[spec.Target]
+				worker, ok := w.workers[spec.Target]
 				if !ok {
-					return fmt.Errorf("workflow arbiter %s: unknown worker %q", name, spec.Target)
+					return nil, nil, fmt.Errorf("workflow arbiter %s: unknown worker %q", name, spec.Target)
 				}
 				if !r.supportsWorkerRuntime(worker.Kind) {
-					return fmt.Errorf("workflow arbiter %s: no runtime handler registered for worker %s (%s)", name, worker.Name, worker.Kind)
+					return nil, nil, fmt.Errorf("workflow arbiter %s: no runtime handler registered for worker %s (%s)", name, worker.Name, worker.Kind)
 				}
 				workerCopy := worker
 				dispatch.worker = &workerCopy
@@ -522,8 +630,8 @@ func (r *Runner) compileDispatchers() error {
 				sinkTarget = worker.Target
 			}
 			handlers = append(handlers, dispatch)
-			if _, ok := r.sinks[handlerKey]; !ok {
-				r.sinks[handlerKey] = &sinkState{
+			if _, ok := sinks[handlerKey]; !ok {
+				sinks[handlerKey] = &sinkState{
 					SinkSnapshot: SinkSnapshot{
 						Key:       handlerKey,
 						Alias:     sinkAlias,
@@ -534,9 +642,9 @@ func (r *Runner) compileDispatchers() error {
 				}
 			}
 		}
-		r.dispatchers[name] = handlers
+		dispatchers[name] = handlers
 	}
-	return nil
+	return dispatchers, sinks, nil
 }
 
 func (r *Runner) supportsHandler(kind arbiter.ArbiterHandlerKind) bool {
