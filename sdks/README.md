@@ -7,7 +7,7 @@ Thin Arbiter clients live here, generated or packaged off the gRPC APIs in
 Current SDKs:
 
 - `python/` — generated protobuf/grpc client plus a small convenience wrapper
-- `node/` — thin `@grpc/grpc-js` client with runtime proto loading
+- `ts/` — pure vanilla TypeScript in-process WASM runtime (zero npm, zero build step)
 - `rust/` — `tonic` client crate with `build.rs` proto compilation
 
 All three target the same control-plane surface:

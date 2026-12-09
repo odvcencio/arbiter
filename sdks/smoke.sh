@@ -42,10 +42,8 @@ fi
 export PYTHONPATH="${ROOT}/sdks/python/src"
 python3 "${ROOT}/sdks/python/examples/smoke.py"
 
-pushd "${ROOT}/sdks/node" >/dev/null
-npm ci --no-audit --no-fund
-node examples/smoke.js
-popd >/dev/null
+"${ROOT}/sdks/ts/build-wasm.sh"
+node "${ROOT}/sdks/ts/examples/runtime.ts"
 
 pushd "${ROOT}/sdks/rust" >/dev/null
 cargo run --locked --quiet --example smoke

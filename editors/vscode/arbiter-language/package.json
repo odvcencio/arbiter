@@ -5,7 +5,7 @@
   "version": "1.0.0",
   "publisher": "odvcencio",
   "license": "MIT",
-  "main": "./extension.js",
+  "main": "./extension.ts",
   "engines": {
     "vscode": "^1.88.0"
   },

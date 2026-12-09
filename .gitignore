@@ -13,7 +13,7 @@
 /docs/superpowers/
 
 # SDK build artifacts
-sdks/node/node_modules/
+sdks/ts/wasm/
 sdks/rust/target/
 __pycache__/
 *.pyc
@@ -34,5 +34,5 @@ dist/
 
 # Playground build artifacts
 editors/playground/arbiter.wasm
-editors/playground/wasm_exec.js
-editors/playground/loader.js
+editors/playground/wasm_exec.ts
+editors/playground/arbiter.ts
