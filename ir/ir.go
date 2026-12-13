@@ -717,55 +717,103 @@ func (p *Program) RebuildIndexes() {
 }
 
 func (p *Program) rebuildIndexes() {
-	p.tagIndex = make(map[string]int, len(p.Tags))
-	for i := range p.Tags {
-		if _, ok := p.tagIndex[p.Tags[i].Name]; ok {
-			continue
+	if len(p.Tags) > 0 {
+		p.tagIndex = make(map[string]int, len(p.Tags))
+		for i := range p.Tags {
+			if _, ok := p.tagIndex[p.Tags[i].Name]; ok {
+				continue
+			}
+			p.tagIndex[p.Tags[i].Name] = i
 		}
-		p.tagIndex[p.Tags[i].Name] = i
+	} else {
+		p.tagIndex = nil
 	}
-	p.constIndex = make(map[string]int, len(p.Consts))
-	for i := range p.Consts {
-		p.constIndex[p.Consts[i].Name] = i
+	if len(p.Consts) > 0 {
+		p.constIndex = make(map[string]int, len(p.Consts))
+		for i := range p.Consts {
+			p.constIndex[p.Consts[i].Name] = i
+		}
+	} else {
+		p.constIndex = nil
 	}
-	p.factSchemaIndex = make(map[string]int, len(p.FactSchemas))
-	for i := range p.FactSchemas {
-		p.factSchemaIndex[p.FactSchemas[i].Name] = i
+	if len(p.FactSchemas) > 0 {
+		p.factSchemaIndex = make(map[string]int, len(p.FactSchemas))
+		for i := range p.FactSchemas {
+			p.factSchemaIndex[p.FactSchemas[i].Name] = i
+		}
+	} else {
+		p.factSchemaIndex = nil
 	}
-	p.outcomeSchemaIndex = make(map[string]int, len(p.OutcomeSchemas))
-	for i := range p.OutcomeSchemas {
-		p.outcomeSchemaIndex[p.OutcomeSchemas[i].Name] = i
+	if len(p.OutcomeSchemas) > 0 {
+		p.outcomeSchemaIndex = make(map[string]int, len(p.OutcomeSchemas))
+		for i := range p.OutcomeSchemas {
+			p.outcomeSchemaIndex[p.OutcomeSchemas[i].Name] = i
+		}
+	} else {
+		p.outcomeSchemaIndex = nil
 	}
-	p.strategyIndex = make(map[string]int, len(p.Strategies))
-	for i := range p.Strategies {
-		p.strategyIndex[p.Strategies[i].Name] = i
+	if len(p.Strategies) > 0 {
+		p.strategyIndex = make(map[string]int, len(p.Strategies))
+		for i := range p.Strategies {
+			p.strategyIndex[p.Strategies[i].Name] = i
+		}
+	} else {
+		p.strategyIndex = nil
 	}
-	p.workerIndex = make(map[string]int, len(p.Workers))
-	for i := range p.Workers {
-		p.workerIndex[p.Workers[i].Name] = i
+	if len(p.Workers) > 0 {
+		p.workerIndex = make(map[string]int, len(p.Workers))
+		for i := range p.Workers {
+			p.workerIndex[p.Workers[i].Name] = i
+		}
+	} else {
+		p.workerIndex = nil
 	}
-	p.segmentIndex = make(map[string]int, len(p.Segments))
-	for i := range p.Segments {
-		p.segmentIndex[p.Segments[i].Name] = i
+	if len(p.Segments) > 0 {
+		p.segmentIndex = make(map[string]int, len(p.Segments))
+		for i := range p.Segments {
+			p.segmentIndex[p.Segments[i].Name] = i
+		}
+	} else {
+		p.segmentIndex = nil
 	}
-	p.ruleIndex = make(map[string]int, len(p.Rules))
-	for i := range p.Rules {
-		p.ruleIndex[p.Rules[i].Name] = i
+	if len(p.Rules) > 0 {
+		p.ruleIndex = make(map[string]int, len(p.Rules))
+		for i := range p.Rules {
+			p.ruleIndex[p.Rules[i].Name] = i
+		}
+	} else {
+		p.ruleIndex = nil
 	}
-	p.flagIndex = make(map[string]int, len(p.Flags))
-	for i := range p.Flags {
-		p.flagIndex[p.Flags[i].Name] = i
+	if len(p.Flags) > 0 {
+		p.flagIndex = make(map[string]int, len(p.Flags))
+		for i := range p.Flags {
+			p.flagIndex[p.Flags[i].Name] = i
+		}
+	} else {
+		p.flagIndex = nil
 	}
-	p.expertIndex = make(map[string]int, len(p.Expert))
-	for i := range p.Expert {
-		p.expertIndex[p.Expert[i].Name] = i
+	if len(p.Expert) > 0 {
+		p.expertIndex = make(map[string]int, len(p.Expert))
+		for i := range p.Expert {
+			p.expertIndex[p.Expert[i].Name] = i
+		}
+	} else {
+		p.expertIndex = nil
 	}
-	p.arbiterIndex = make(map[string]int, len(p.Arbiters))
-	for i := range p.Arbiters {
-		p.arbiterIndex[p.Arbiters[i].Name] = i
+	if len(p.Arbiters) > 0 {
+		p.arbiterIndex = make(map[string]int, len(p.Arbiters))
+		for i := range p.Arbiters {
+			p.arbiterIndex[p.Arbiters[i].Name] = i
+		}
+	} else {
+		p.arbiterIndex = nil
 	}
-	p.tableIndex = make(map[string]int, len(p.Tables))
-	for i := range p.Tables {
-		p.tableIndex[p.Tables[i].Name] = i
+	if len(p.Tables) > 0 {
+		p.tableIndex = make(map[string]int, len(p.Tables))
+		for i := range p.Tables {
+			p.tableIndex[p.Tables[i].Name] = i
+		}
+	} else {
+		p.tableIndex = nil
 	}
 }

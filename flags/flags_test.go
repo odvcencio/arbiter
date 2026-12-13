@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1226,4 +1227,49 @@ flag test type multivariate default "a" {
 	if v.Int("count", 0) != 20 {
 		t.Errorf("count: got %d, want 20", v.Int("count", 0))
 	}
+}
+
+func TestFlagsConcurrentReloadAndVariant(t *testing.T) {
+	src1 := []byte(`
+segment vip { user.tier == "vip" }
+flag f1 type boolean default false {
+	when vip then true
+}
+`)
+	src2 := []byte(`
+segment vip { user.tier == "enterprise" }
+flag f1 type boolean default false {
+	when vip then true
+}
+`)
+	f, err := Load(src1)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	ctx := map[string]any{"user": map[string]any{"tier": "vip"}}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				_ = f.Variant("f1", ctx)
+				_ = f.Enabled("f1", ctx)
+				_ = f.Explain("f1", ctx)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 30; j++ {
+			if j%2 == 0 {
+				_ = f.Reload(src2)
+			} else {
+				_ = f.Reload(src1)
+			}
+		}
+	}()
+	wg.Wait()
 }

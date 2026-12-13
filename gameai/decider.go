@@ -124,7 +124,7 @@ func (d *Decider) Eval(ctx vm.DataContext, tr *Trace) ([]vm.Match, error) {
 // costs nothing. When no candidate qualifies the Choice is not OK and the
 // error is nil.
 func (d *Decider) Decide(ctx vm.DataContext, sel Selection, seed uint64, tr *Trace) (Choice, error) {
-	if err := d.eval(ctx, tr); err != nil {
+	if err := d.evalMode(ctx, tr, sel.mode == selFirst && tr == nil); err != nil {
 		return Choice{}, err
 	}
 	list := d.out.List
@@ -183,6 +183,10 @@ func (d *Decider) Decide(ctx vm.DataContext, sel Selection, seed uint64, tr *Tra
 }
 
 func (d *Decider) eval(ctx vm.DataContext, tr *Trace) error {
+	return d.evalMode(ctx, tr, false)
+}
+
+func (d *Decider) evalMode(ctx vm.DataContext, tr *Trace, firstOnly bool) error {
 	if b, ok := ctx.(interface{ boundProgram() *Program }); ok && b.boundProgram() != d.prog {
 		return fmt.Errorf("gameai: decision %q: context is bound to a different program", d.tag)
 	}
@@ -191,7 +195,13 @@ func (d *Decider) eval(ctx vm.DataContext, tr *Trace) error {
 		tr.VM.Reset()
 		d.out.Trace = &tr.VM
 	}
-	if err := d.ev.EvalInto(ctx, &d.out); err != nil {
+	var err error
+	if firstOnly {
+		err = d.ev.EvalFirstInto(ctx, &d.out)
+	} else {
+		err = d.ev.EvalInto(ctx, &d.out)
+	}
+	if err != nil {
 		return fmt.Errorf("gameai: decision %q: %w", d.tag, err)
 	}
 	return nil

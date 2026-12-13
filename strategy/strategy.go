@@ -3,6 +3,7 @@ package strategy
 import (
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"m31labs.dev/arbiter/compiler"
@@ -24,6 +25,38 @@ type Definition struct {
 	Returns    string
 	Ruleset    *compiler.CompiledRuleset
 	Candidates []Candidate
+
+	poolOnce sync.Once
+	sp       *vm.StringPool
+	evPool   sync.Pool
+}
+
+func (d *Definition) stringPool() *vm.StringPool {
+	d.poolOnce.Do(func() {
+		if d.Ruleset != nil && d.Ruleset.Constants != nil {
+			d.sp = vm.NewStringPool(d.Ruleset.Constants.Strings())
+		} else {
+			d.sp = vm.NewStringPool(nil)
+		}
+	})
+	return d.sp
+}
+
+func (d *Definition) borrowEvaluator() (*vm.Evaluator, *vm.StringPool) {
+	sp := d.stringPool()
+	if v := d.evPool.Get(); v != nil {
+		ev := v.(*vm.Evaluator)
+		ev.ResetForRequest()
+		return ev, sp
+	}
+	return vm.NewEvaluator(d.Ruleset, sp), sp
+}
+
+func (d *Definition) releaseEvaluator(ev *vm.Evaluator) {
+	if ev != nil {
+		ev.ResetForRequest()
+		d.evPool.Put(ev)
+	}
 }
 
 // Candidate captures one recognizable strategy shape/path within an ordered declaration.
@@ -38,6 +71,8 @@ type Candidate struct {
 	ActiveUntilUnixNano int64
 	Rollout             *govern.PercentRollout
 	IsElse              bool
+	subject             string
+	checkPrefix         string
 }
 
 // Result is the outcome of recognizing and selecting one strategy path.
@@ -58,8 +93,10 @@ func Compile(program *ir.Program, segments *govern.SegmentSet) (*Strategies, err
 		segments = govern.NewSegmentSet()
 	}
 	s := &Strategies{
-		defs:     make(map[string]*Definition, len(program.Strategies)),
 		segments: segments,
+	}
+	if len(program.Strategies) > 0 {
+		s.defs = make(map[string]*Definition, len(program.Strategies))
 	}
 	for i := range program.Strategies {
 		def, err := lowerDefinition(program, &program.Strategies[i])
@@ -102,15 +139,21 @@ func (s *Strategies) evaluate(name string, rc *govern.RequestCache, bundleID str
 	if !ok {
 		return Result{}, fmt.Errorf("strategy %q not found", name)
 	}
-	sp := vm.NewStringPool(def.Ruleset.Constants.Strings())
+	evaluator, sp := def.borrowEvaluator()
+	defer def.releaseEvaluator(evaluator)
 	dc := vm.DataFromMap(rc.Context(), sp)
-	evaluator := vm.NewEvaluator(def.Ruleset, sp)
 	trace := &govern.Arbitrace{}
 
 	for i, rule := range def.Ruleset.Rules {
 		candidate := def.Candidates[i]
-		subject := def.Name + "/" + candidate.Label
-		checkPrefix := "strategy:" + def.Name + "/" + candidate.Label + ":"
+		subject := candidate.subject
+		if subject == "" {
+			subject = def.Name + "/" + candidate.Label
+		}
+		checkPrefix := candidate.checkPrefix
+		if checkPrefix == "" {
+			checkPrefix = "strategy:" + subject + ":"
+		}
 		killSwitch, rollout := effectiveCandidateGovernance(bundleID, def.Name, candidate, view)
 
 		if killSwitch.RecordScoped(trace, govern.ArbitraceScopeStrategyCandidate, subject, checkPrefix+"kill_switch") {
@@ -146,7 +189,7 @@ func (s *Strategies) evaluate(name string, rc *govern.RequestCache, bundleID str
 		}
 
 		if rollout != nil {
-			decision := govern.DecidePercentRollout(*rollout, rc.Context())
+			decision := govern.DecidePercentRollout(*rollout, rc.NestedContext())
 			trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeStrategyCandidate, subject, govern.ArbitraceKindRollout, rollout.Namespace, checkPrefix+"rollout", decision.Allowed, decision.Detail())
 			if !decision.Allowed {
 				continue
@@ -158,13 +201,11 @@ func (s *Strategies) evaluate(name string, rc *govern.RequestCache, bundleID str
 			return Result{}, fmt.Errorf("strategy %s candidate %s: %w", def.Name, candidate.Label, err)
 		}
 		return Result{
-			Strategy: def.Name,
-			Outcome:  def.Returns,
-			Selected: candidate.Label,
-			Params:   outcome.Params,
-			Arbitrace: govern.Arbitrace{
-				Steps: append([]govern.ArbitraceStep(nil), trace.Steps...),
-			},
+			Strategy:  def.Name,
+			Outcome:   def.Returns,
+			Selected:  candidate.Label,
+			Params:    outcome.Params,
+			Arbitrace: *trace,
 		}, nil
 	}
 
@@ -233,11 +274,14 @@ func lowerDefinition(program *ir.Program, decl *ir.Strategy) (*Definition, error
 	}
 	for i := range decl.Candidates {
 		candidate := decl.Candidates[i]
+		subject := decl.Name + "/" + candidate.Label
 		item := Candidate{
-			Label:      candidate.Label,
-			Segment:    candidate.Segment,
-			KillSwitch: candidate.KillSwitch,
-			IsElse:     candidate.IsElse,
+			Label:       candidate.Label,
+			Segment:     candidate.Segment,
+			KillSwitch:  candidate.KillSwitch,
+			IsElse:      candidate.IsElse,
+			subject:     subject,
+			checkPrefix: "strategy:" + subject + ":",
 		}
 		if candidate.ActiveWindow.HasFrom {
 			ts, err := time.Parse(time.RFC3339Nano, candidate.ActiveWindow.From)
@@ -268,8 +312,10 @@ func lowerDefinition(program *ir.Program, decl *ir.Strategy) (*Definition, error
 
 func compileStrategyRuleset(program *ir.Program, decl *ir.Strategy) (*compiler.CompiledRuleset, error) {
 	synthetic := &ir.Program{
-		Consts: program.Consts,
-		Exprs:  append([]ir.Expr(nil), program.Exprs...),
+		Consts:           program.Consts,
+		Tables:           program.Tables,
+		Exprs:            append([]ir.Expr(nil), program.Exprs...),
+		ValidatedRegexes: program.ValidatedRegexes,
 	}
 	trueID := ir.ExprID(len(synthetic.Exprs))
 	synthetic.Exprs = append(synthetic.Exprs, ir.Expr{

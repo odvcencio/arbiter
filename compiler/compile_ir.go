@@ -17,9 +17,24 @@ func CompileIR(program *ir.Program) (*CompiledRuleset, error) {
 		return nil, fmt.Errorf("nil program")
 	}
 
+	// Pre-size the constant pool from the kinds of expressions present:
+	// string-like expressions intern a string, number-like ones a number.
+	// Each rule also interns at least its name and action name. This is
+	// only a capacity hint; the pool still grows if the estimate is low.
+	strCap := len(program.Rules)*2 + len(program.Tables)
+	numCap := 0
+	for i := range program.Exprs {
+		switch program.Exprs[i].Kind {
+		case ir.ExprStringLit, ir.ExprVarRef, ir.ExprLocalRef, ir.ExprSecretRef:
+			strCap++
+		case ir.ExprNumberLit, ir.ExprQuantityLit, ir.ExprTimestampLit:
+			numCap++
+		}
+	}
+
 	c := &irCompiler{
 		program: program,
-		pool:    intern.NewPool(),
+		pool:    intern.NewPoolWithCap(strCap, numCap),
 	}
 	return c.compile()
 }
@@ -38,6 +53,23 @@ func (c *irCompiler) compile() (*CompiledRuleset, error) {
 		Constants: c.pool,
 	}
 	c.rs = rs
+
+	if len(c.program.Tables) > 0 {
+		rs.Tables = make([]CompiledTable, 0, len(c.program.Tables))
+	}
+	if len(c.program.Rules) > 0 {
+		rs.Rules = make([]RuleHeader, 0, len(c.program.Rules))
+		actionCap := len(c.program.Rules)
+		for i := range c.program.Rules {
+			if c.program.Rules[i].Fallback != nil {
+				actionCap++
+			}
+		}
+		rs.Actions = make([]ActionEntry, 0, actionCap)
+	}
+	if instrCap := len(c.program.Exprs) * InstrSize; instrCap > 0 && len(c.program.Rules) > 0 {
+		rs.Instructions = make([]byte, 0, instrCap)
+	}
 
 	// Compile table declarations first so lookups can reference them.
 	for i := range c.program.Tables {

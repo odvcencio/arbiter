@@ -43,7 +43,21 @@ func Bucket(userID string) int {
 
 // RolloutBucket returns a deterministic 0..9999 bucket scoped by namespace.
 func RolloutBucket(namespace, subject string) uint16 {
-	h := sha256.Sum256([]byte(namespace + "\x00" + subject))
+	var stackBuf [256]byte
+	totalLen := len(namespace) + 1 + len(subject)
+	var data []byte
+	if totalLen <= len(stackBuf) {
+		n := copy(stackBuf[:], namespace)
+		stackBuf[n] = 0
+		n += 1 + copy(stackBuf[n+1:], subject)
+		data = stackBuf[:n]
+	} else {
+		data = make([]byte, totalLen)
+		n := copy(data, namespace)
+		data[n] = 0
+		copy(data[n+1:], subject)
+	}
+	h := sha256.Sum256(data)
 	n := binary.BigEndian.Uint32(h[:4])
 	return uint16(n % uint32(RolloutResolution))
 }
@@ -78,6 +92,20 @@ func RolloutSubject(ctx map[string]any, key string) (string, bool) {
 		if value, ok := stringifyRolloutValue(ctx["user_id"]); ok {
 			return value, true
 		}
+	}
+	if value, ok := resolveRolloutValue(ctx, key); ok {
+		return value, true
+	}
+	// Only re-nest when ctx actually contains dotted top-level keys.
+	hasDotted := false
+	for k := range ctx {
+		if strings.IndexByte(k, '.') >= 0 {
+			hasDotted = true
+			break
+		}
+	}
+	if !hasDotted {
+		return "", false
 	}
 	nested := NestDottedKeys(ctx)
 	if value, ok := resolveRolloutValue(nested, key); ok {
@@ -156,8 +184,16 @@ func (d RolloutDecision) Detail() string {
 }
 
 func resolveRolloutValue(current any, key string) (string, bool) {
-	parts := strings.Split(key, ".")
-	for _, part := range parts {
+	rem := key
+	for rem != "" {
+		var part string
+		if dot := strings.IndexByte(rem, '.'); dot >= 0 {
+			part = rem[:dot]
+			rem = rem[dot+1:]
+		} else {
+			part = rem
+			rem = ""
+		}
 		next, ok := current.(map[string]any)
 		if !ok {
 			return "", false

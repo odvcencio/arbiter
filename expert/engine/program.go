@@ -117,9 +117,11 @@ func NewProgram(prog *ir.Program, segments *govern.SegmentSet) (*Program, error)
 	}
 
 	syntheticProgram := &ir.Program{
-		Consts: prog.Consts,
-		Exprs:  prog.Exprs,
-		Rules:  syntheticRules,
+		Consts:           prog.Consts,
+		Tables:           prog.Tables,
+		Exprs:            prog.Exprs,
+		ValidatedRegexes: prog.ValidatedRegexes,
+		Rules:            syntheticRules,
 	}
 	syntheticProgram.RebuildIndexes()
 

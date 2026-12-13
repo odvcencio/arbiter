@@ -55,3 +55,23 @@ func TestNestDottedKeysMergesExistingMapAndDottedChild(t *testing.T) {
 		t.Fatalf("user.name = %#v, want alice", got)
 	}
 }
+
+func TestNestDottedKeysDoesNotMutateCallerMaps(t *testing.T) {
+	origUser := map[string]any{"plan": "pro"}
+	input := map[string]any{
+		"user":    origUser,
+		"user.id": "u_123",
+	}
+
+	nested := NestDottedKeys(input)
+	nestedUser, ok := nested["user"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected nested user map, got %#v", nested["user"])
+	}
+	if nestedUser["plan"] != "pro" || nestedUser["id"] != "u_123" {
+		t.Fatalf("unexpected nested user: %#v", nestedUser)
+	}
+	if _, mutated := origUser["id"]; mutated {
+		t.Fatalf("NestDottedKeys mutated caller's nested map: %#v", origUser)
+	}
+}

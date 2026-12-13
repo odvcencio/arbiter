@@ -113,16 +113,42 @@ func CheckSourceCoverage(root *gotreesitter.Node, source []byte, lang *gotreesit
 	return checkSource(root, source, lang, false)
 }
 
+// CheckSourceCoverageStrict runs CheckSourceCoverage with arithmetic-literal and
+// operator-leaf validation enabled so callers (such as ParseSource + LowerChecked)
+// do not need to run a second tree coverage pass during lowering.
+func CheckSourceCoverageStrict(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language) error {
+	if root == nil {
+		return fmt.Errorf("nil root node")
+	}
+	if lang == nil {
+		return fmt.Errorf("nil language")
+	}
+	return checkSource(root, source, lang, true)
+}
+
 func isGrammarSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
+func hasBOM(source []byte) bool {
+	return len(source) >= 3 && source[0] == 0xEF && source[1] == 0xBB && source[2] == 0xBF
+}
+
+func isOperatorByte(b byte) bool {
+	return b == '+' || b == '-' || b == '*' || b == '/'
+}
+
 func newCoverageError(source []byte, pos int, kind CoverageKind, inDecl bool) *SourceCoverageError {
 	bom := 0
-	if bytes.HasPrefix(source, []byte{0xEF, 0xBB, 0xBF}) {
+	if hasBOM(source) {
 		bom = 3
 	}
-	line := 1 + bytes.Count(source[:pos], []byte("\n"))
+	line := 1
+	for _, b := range source[:pos] {
+		if b == '\n' {
+			line++
+		}
+	}
 	lineStart := bytes.LastIndexByte(source[:pos], '\n') + 1
 	if line == 1 {
 		lineStart = bom
@@ -165,21 +191,23 @@ type coverageWalker struct {
 	// behind when it drops a declaration.
 	looseStart int
 	// hiddenUsed holds the comparisons whose single hidden operator has been
-	// seen, keyed by span.
+	// seen, keyed by span. It is allocated lazily by hiddenOperator, only
+	// when a hidden operator is actually seen.
 	hiddenUsed map[[2]uint32]struct{}
 	// lastLeaf and lastParent are the token that last advanced the cursor.
 	lastLeaf, lastParent *gotreesitter.Node
 }
 
 func checkSource(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language, arith bool) error {
-	w := &coverageWalker{source: source, lang: lang, arith: arith, looseStart: -1, hiddenUsed: map[[2]uint32]struct{}{}}
-	if bytes.HasPrefix(source, []byte{0xEF, 0xBB, 0xBF}) {
+	w := &coverageWalker{source: source, lang: lang, arith: arith, looseStart: -1}
+	if hasBOM(source) {
 		w.cursor = 3
 	}
 	// An ERROR root holds the declarations that parsed and the remains of
 	// the ones that did not, so its children are checked the same way.
 	if root.Type(lang) == "source_file" || root.IsError() {
-		for i := 0; i < int(root.ChildCount()); i++ {
+		childCount := int(root.ChildCount())
+		for i := 0; i < childCount; i++ {
 			c := root.Child(i)
 			if _, ok := rootNodeKinds[c.Type(lang)]; !ok {
 				if w.looseStart < 0 {
@@ -188,6 +216,9 @@ func checkSource(root *gotreesitter.Node, source []byte, lang *gotreesitter.Lang
 				continue
 			}
 			if c.Type(lang) != "comment" {
+				if w.decls == nil {
+					w.decls = make([][2]uint32, 0, childCount-i)
+				}
 				w.decls = append(w.decls, [2]uint32{c.StartByte(), c.EndByte()})
 			}
 		}
@@ -248,6 +279,9 @@ func (w *coverageWalker) hiddenOperator(text []byte, start, end uint32) bool {
 		key := [2]uint32{c.StartByte(), c.EndByte()}
 		if _, used := w.hiddenUsed[key]; used {
 			return false
+		}
+		if w.hiddenUsed == nil {
+			w.hiddenUsed = make(map[[2]uint32]struct{})
 		}
 		w.hiddenUsed[key] = struct{}{}
 		return true
@@ -331,7 +365,7 @@ func (w *coverageWalker) gap(end uint32) error {
 	if gap[first] == '%' {
 		kind = CoveragePercent
 	} else if op := w.lastLeaf; op != nil && !op.IsNamed() && op.EndByte() == start && op.EndByte() == op.StartByte()+1 &&
-		bytes.IndexByte([]byte("+-*/"), w.source[op.StartByte()]) >= 0 &&
+		isOperatorByte(w.source[op.StartByte()]) &&
 		(w.lastParent == nil || w.lastParent.Type(w.lang) != "arbiter_wildcard") {
 		// A dangling arithmetic operator: report the operator with the
 		// negation guidance, as before the unparsed-source check existed.
@@ -353,9 +387,10 @@ func (w *coverageWalker) walk(n, parent *gotreesitter.Node) error {
 	if numericLiteral {
 		// Signed literals contain a visible sign and a hidden immediate
 		// token. Recovery can retain only the sign, without HasError.
-		// Check the whole literal before treating its span as opaque.
-		text := string(w.source[n.StartByte():n.EndByte()])
-		if !w.arith && (text == "-" || text == "+") {
+		// Check for a bare sign before parsing the full literal so unary
+		// minus keeps its negation guidance even when w.arith is true.
+		b := w.source[n.StartByte():n.EndByte()]
+		if len(b) == 1 && (b[0] == '-' || b[0] == '+') {
 			if err := w.gap(n.StartByte()); err != nil {
 				return err
 			}
@@ -364,6 +399,7 @@ func (w *coverageWalker) walk(n, parent *gotreesitter.Node) error {
 			return newCoverageError(w.source, pos, CoverageOperator, inDecl)
 		}
 		if w.arith {
+			text := string(b)
 			if kind != "number_literal" {
 				parts := strings.Fields(text)
 				if len(parts) != 2 {
@@ -392,12 +428,14 @@ func (w *coverageWalker) walk(n, parent *gotreesitter.Node) error {
 		return nil
 	}
 	w.stack = append(w.stack, n)
-	defer func() { w.stack = w.stack[:len(w.stack)-1] }()
-	for i := 0; i < int(n.ChildCount()); i++ {
+	childCount := int(n.ChildCount())
+	for i := 0; i < childCount; i++ {
 		if err := w.walk(n.Child(i), n); err != nil {
+			w.stack = w.stack[:len(w.stack)-1]
 			return err
 		}
 	}
+	w.stack = w.stack[:len(w.stack)-1]
 	return nil
 }
 
@@ -407,7 +445,7 @@ func (w *coverageWalker) walk(n, parent *gotreesitter.Node) error {
 // timestamps and exponents) retain their contents as literal text.
 func (w *coverageWalker) checkOperatorLeaf(n, parent *gotreesitter.Node) error {
 	source, lang := w.source, w.lang
-	if n.IsNamed() || n.EndByte() != n.StartByte()+1 || bytes.IndexByte([]byte("+-*/%"), source[n.StartByte()]) < 0 {
+	if n.IsNamed() || n.EndByte() != n.StartByte()+1 || !(isOperatorByte(source[n.StartByte()]) || source[n.StartByte()] == '%') {
 		return nil
 	}
 	if parent == nil {

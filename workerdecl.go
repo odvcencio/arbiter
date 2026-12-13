@@ -25,7 +25,7 @@ const (
 )
 
 func compileWorkers(program *ir.Program) (map[string]WorkerDeclaration, error) {
-	if program == nil {
+	if program == nil || len(program.Workers) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]WorkerDeclaration, len(program.Workers))

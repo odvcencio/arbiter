@@ -1,6 +1,8 @@
 package govern
 
 import (
+	"sync"
+
 	"m31labs.dev/arbiter/compiler"
 	"m31labs.dev/arbiter/vm"
 )
@@ -10,6 +12,21 @@ type CompiledSegment struct {
 	Name    string
 	Source  string
 	Ruleset *compiler.CompiledRuleset
+
+	poolOnce sync.Once
+	pool     *vm.StringPool
+	evPool   sync.Pool
+}
+
+func (s *CompiledSegment) stringPool() *vm.StringPool {
+	s.poolOnce.Do(func() {
+		if s.Ruleset != nil && s.Ruleset.Constants != nil {
+			s.pool = vm.NewStringPool(s.Ruleset.Constants.Strings())
+		} else {
+			s.pool = vm.NewStringPool(nil)
+		}
+	})
+	return s.pool
 }
 
 // Eval evaluates a compiled segment against a nested context map. A runtime
@@ -25,14 +42,22 @@ func (s *CompiledSegment) EvalWithProfile(nestedCtx map[string]any, profile vm.N
 	if s == nil || s.Ruleset == nil {
 		return false, nil
 	}
-	sp := vm.NewStringPool(s.Ruleset.Constants.Strings())
-	dc := vm.DataFromMap(nestedCtx, sp)
-	prepared, err := vm.NewPreparedEvaluator(s.Ruleset, sp, nil)
-	if err != nil {
-		return false, err
+	sp := s.stringPool()
+	var prepared *vm.PreparedEvaluator
+	if v := s.evPool.Get(); v != nil {
+		prepared = v.(*vm.PreparedEvaluator)
+	} else {
+		var err error
+		prepared, err = vm.NewPreparedEvaluator(s.Ruleset, sp, nil)
+		if err != nil {
+			return false, err
+		}
 	}
 	prepared.SetNumericProfile(profile)
+	dc := vm.DataFromMap(nestedCtx, sp)
 	matched, err := prepared.Eval(dc)
+	prepared.SetNumericProfile(vm.NumericDefault)
+	s.evPool.Put(prepared)
 	if err != nil {
 		return false, err
 	}
@@ -46,7 +71,7 @@ type SegmentSet struct {
 
 // NewSegmentSet creates an empty set.
 func NewSegmentSet() *SegmentSet {
-	return &SegmentSet{segments: make(map[string]*CompiledSegment)}
+	return &SegmentSet{}
 }
 
 // Add registers a pre-compiled segment.

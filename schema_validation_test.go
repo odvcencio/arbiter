@@ -3,6 +3,8 @@ package arbiter
 import (
 	"strings"
 	"testing"
+
+	"m31labs.dev/arbiter/ir"
 )
 
 func TestCompileFullNormalizesFactSchemaKey(t *testing.T) {
@@ -291,5 +293,54 @@ rule Broken {
 	}
 	if !strings.Contains(err.Error(), `decimal<currency>[USD] + decimal<currency>[EUR]`) {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestValidationSuggestionsDidYouMean(t *testing.T) {
+	// Undeclared nested field in closed input schema suggests nearest declared field.
+	_, err := Compile([]byte(`
+input {
+	order: {
+		total: number
+	}
+}
+rule R {
+	when { order.totla > 10 }
+	then Flag {}
+}
+`), WithInputSchema(&ir.InputSchema{Closed: true}))
+	if err == nil || !strings.Contains(err.Error(), `did you mean "order.total"`) {
+		t.Fatalf("expected did you mean order.total, got: %v", err)
+	}
+
+	// Strategy referencing a misspelled segment suggests nearest declared segment.
+	_, err = Compile([]byte(`
+segment vip_user { user.tier == "vip" }
+outcome Decision { allow: bool }
+strategy Pick returns Decision {
+	when segment vip_usre { true } then Yes { allow: true }
+	else No { allow: false }
+}
+`))
+	if err == nil || !strings.Contains(err.Error(), `did you mean "vip_user"`) {
+		t.Fatalf("expected did you mean vip_user, got: %v", err)
+	}
+
+	// Lookup referencing a misspelled table suggests nearest declared table.
+	_, err = Compile([]byte(`
+table risk_limits {
+	country: string | limit: number
+	"US"            | 100
+}
+rule Check {
+	when {
+		let row = lookup risk_limts where country == "US"
+		row.limit > 0
+	}
+	then Allow {}
+}
+`))
+	if err == nil || !strings.Contains(err.Error(), `did you mean "risk_limits"`) {
+		t.Fatalf("expected did you mean risk_limits, got: %v", err)
 	}
 }

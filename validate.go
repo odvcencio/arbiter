@@ -52,6 +52,39 @@ type programValidator struct {
 	constRefStack []string
 }
 
+func (v *programValidator) nearestSegment(name string) (string, bool) {
+	if v == nil || v.program == nil {
+		return "", false
+	}
+	candidates := make([]string, len(v.program.Segments))
+	for i := range v.program.Segments {
+		candidates[i] = v.program.Segments[i].Name
+	}
+	return nearestNameCandidate(name, candidates)
+}
+
+func (v *programValidator) nearestTable(name string) (string, bool) {
+	if v == nil || v.program == nil {
+		return "", false
+	}
+	candidates := make([]string, len(v.program.Tables))
+	for i := range v.program.Tables {
+		candidates[i] = v.program.Tables[i].Name
+	}
+	return nearestNameCandidate(name, candidates)
+}
+
+func (v *programValidator) nearestRuleField(name string, schema *ir.OutcomeSchema) (string, bool) {
+	if schema == nil {
+		return "", false
+	}
+	candidates := make([]string, len(schema.Fields))
+	for i := range schema.Fields {
+		candidates[i] = schema.Fields[i].Name
+	}
+	return nearestNameCandidate(name, candidates)
+}
+
 func (v *programValidator) warn(span ir.Span, msg string) {
 	v.warnings = append(v.warnings, Diagnostic{
 		Severity: DiagWarning,
@@ -513,6 +546,9 @@ func (v *programValidator) validateStrategy(strategy *ir.Strategy) error {
 		}
 		if candidate.Segment != "" {
 			if _, ok := v.program.SegmentByName(candidate.Segment); !ok {
+				if suggestion, ok := v.nearestSegment(candidate.Segment); ok {
+					return spanError(candidate.Span, "strategy %s candidate %s: unknown segment %q; did you mean %q?", strategy.Name, candidate.Label, candidate.Segment, suggestion)
+				}
 				return spanError(candidate.Span, "strategy %s candidate %s: unknown segment %q", strategy.Name, candidate.Label, candidate.Segment)
 			}
 		}
@@ -813,7 +849,7 @@ func (v *programValidator) validateFactAction(rule *ir.ExpertRule, env *validati
 		if !ok {
 			return spanError(param.Span, "expert rule %s %s %s: unknown field %q", rule.Name, rule.ActionKind, rule.Target, param.Key)
 		}
-		if err := v.validateAssignedType(param.Value, field, env, rule.Name, string(rule.ActionKind), rule.Target); err != nil {
+		if err := v.validateAssignedType(param.Value, field, env, "expert rule", rule.Name, string(rule.ActionKind), rule.Target); err != nil {
 			return err
 		}
 		delete(required, param.Key)
@@ -849,7 +885,7 @@ func (v *programValidator) validateModifyAction(rule *ir.ExpertRule, env *valida
 		if !ok {
 			return spanError(param.Span, "expert rule %s modify %s: unknown field %q", rule.Name, rule.Target, param.Key)
 		}
-		if err := v.validateAssignedType(param.Value, field, env, rule.Name, "modify", rule.Target); err != nil {
+		if err := v.validateAssignedType(param.Value, field, env, "expert rule", rule.Name, "modify", rule.Target); err != nil {
 			return err
 		}
 	}
@@ -885,7 +921,7 @@ func (v *programValidator) validateOutcomeAction(rule *ir.ExpertRule, env *valid
 		if !ok {
 			return spanError(param.Span, "expert rule %s emit %s: unknown field %q", rule.Name, rule.Target, param.Key)
 		}
-		if err := v.validateAssignedType(param.Value, field, env, rule.Name, "emit", rule.Target); err != nil {
+		if err := v.validateAssignedType(param.Value, field, env, "expert rule", rule.Name, "emit", rule.Target); err != nil {
 			return err
 		}
 		delete(required, param.Key)
@@ -914,6 +950,9 @@ func (v *programValidator) validateStrategyOutcomeParams(strategy *ir.Strategy, 
 	for _, param := range candidate.Params {
 		field, ok := outcomeSchemaField(schema, param.Key)
 		if !ok {
+			if suggestion, ok := v.nearestRuleField(param.Key, schema); ok {
+				return spanError(param.Span, "strategy %s candidate %s: unknown field %q on %s; did you mean %q?", strategy.Name, candidate.Label, param.Key, strategy.Returns, suggestion)
+			}
 			return spanError(param.Span, "strategy %s candidate %s: unknown field %q on %s", strategy.Name, candidate.Label, param.Key, strategy.Returns)
 		}
 		if err := v.validateStrategyAssignedType(strategy, candidate, param.Value, field, env); err != nil {
@@ -953,7 +992,7 @@ func (v *programValidator) validateRuleAction(rule *ir.Rule, action *ir.Action, 
 		if !ok {
 			return spanError(param.Span, "rule %s action %s: unknown field %q", rule.Name, action.Name, param.Key)
 		}
-		if err := v.validateAssignedType(param.Value, field, actionEnv, rule.Name, "action", action.Name); err != nil {
+		if err := v.validateAssignedType(param.Value, field, actionEnv, "rule", rule.Name, "action", action.Name); err != nil {
 			return err
 		}
 		delete(required, param.Key)
@@ -977,13 +1016,13 @@ func (v *programValidator) validateStrategyAssignedType(strategy *ir.Strategy, c
 	return nil
 }
 
-func (v *programValidator) validateAssignedType(exprID ir.ExprID, field ir.SchemaField, env *validationEnv, ruleName, action, target string) error {
+func (v *programValidator) validateAssignedType(exprID ir.ExprID, field ir.SchemaField, env *validationEnv, scope, ruleName, action, target string) error {
 	valueType, err := v.validateExpr(exprID, env)
 	if err != nil {
 		return err
 	}
 	if !assignableToField(valueType, field) {
-		return spanError(v.program.Expr(exprID).Span, "expert rule %s %s %s: field %q expects %s, got %s", ruleName, action, target, field.Name, fieldTypeString(field), valueType.String())
+		return spanError(v.program.Expr(exprID).Span, "%s %s %s %s: field %q expects %s, got %s", scope, ruleName, action, target, field.Name, fieldTypeString(field), valueType.String())
 	}
 	return nil
 }
@@ -1258,7 +1297,7 @@ func (v *programValidator) validateBinary(expr *ir.Expr, env *validationEnv) (ex
 		return mergeNumberTypes(leftType, rightType), nil
 	case ir.BinaryMul, ir.BinaryDiv, ir.BinaryMod:
 		if leftType.Base == schemaBaseDecimal || rightType.Base == schemaBaseDecimal {
-			return exprType{}, spanError(expr.Span, "operator %s does not support decimal operands", expr.BinaryOp)
+			return v.validateDecimalBinary(expr, leftType, rightType)
 		}
 		if leftType.isKnown() && leftType.Base != schemaBaseNumber {
 			return exprType{}, spanError(expr.Span, "operator %s expects numeric operands, got %s", expr.BinaryOp, leftType.String())
@@ -1301,6 +1340,57 @@ func (v *programValidator) validateBinary(expr *ir.Expr, env *validationEnv) (ex
 	default:
 		return exprType{Base: schemaBaseBoolean}, nil
 	}
+}
+
+func (v *programValidator) validateDecimalBinary(expr *ir.Expr, leftType, rightType exprType) (exprType, error) {
+	isUnitlessOperand := func(t exprType) bool {
+		return !t.isKnown() || (t.Base == schemaBaseNumber && t.Dimension == "") || (t.Base == schemaBaseDecimal && t.Dimension == "" && t.Unit == "")
+	}
+	isDecimalOrNumber := func(t exprType) bool {
+		return !t.isKnown() || t.Base == schemaBaseDecimal || (t.Base == schemaBaseNumber && t.Dimension == "")
+	}
+	if !isDecimalOrNumber(leftType) || !isDecimalOrNumber(rightType) {
+		return exprType{}, spanError(expr.Span, "operator %s expects decimal or numeric operands, got %s and %s", expr.BinaryOp, leftType.String(), rightType.String())
+	}
+
+	switch expr.BinaryOp {
+	case ir.BinaryMul:
+		if !isUnitlessOperand(leftType) && !isUnitlessOperand(rightType) {
+			return exprType{}, spanError(expr.Span, "operator * requires at least one unitless operand, got %s * %s", leftType.String(), rightType.String())
+		}
+		out := exprType{Base: schemaBaseDecimal}
+		if leftType.Dimension != "" || leftType.Unit != "" {
+			out.Dimension = leftType.Dimension
+			out.Unit = leftType.Unit
+		} else if rightType.Dimension != "" || rightType.Unit != "" {
+			out.Dimension = rightType.Dimension
+			out.Unit = rightType.Unit
+		}
+		return out, nil
+
+	case ir.BinaryDiv:
+		if !isUnitlessOperand(rightType) {
+			if leftType.isKnown() && leftType.Base != schemaBaseDecimal {
+				return exprType{}, spanError(expr.Span, "operator / requires a decimal dividend when dividing by %s", rightType.String())
+			}
+			if leftType.Base == schemaBaseDecimal && !compatibleDecimalTypes(leftType, rightType) {
+				return exprType{}, spanError(expr.Span, "type mismatch: %s / %s", leftType.String(), rightType.String())
+			}
+			// Same-unit division yields unitless decimal.
+			return exprType{Base: schemaBaseDecimal}, nil
+		}
+		return exprType{Base: schemaBaseDecimal, Dimension: leftType.Dimension, Unit: leftType.Unit}, nil
+
+	case ir.BinaryMod:
+		if (leftType.isKnown() && leftType.Base != schemaBaseDecimal) || (rightType.isKnown() && rightType.Base != schemaBaseDecimal) {
+			return exprType{}, spanError(expr.Span, "operator %% requires decimal operands, got %s and %s", leftType.String(), rightType.String())
+		}
+		if !compatibleDecimalTypes(leftType, rightType) {
+			return exprType{}, spanError(expr.Span, "type mismatch: %s %% %s", leftType.String(), rightType.String())
+		}
+		return mergeDecimalTypes(leftType, rightType), nil
+	}
+	return exprType{Base: schemaBaseDecimal}, nil
 }
 
 func (v *programValidator) validateQuantifier(expr *ir.Expr, env *validationEnv) (exprType, error) {
@@ -1396,31 +1486,57 @@ func (v *programValidator) validateLookup(expr *ir.Expr, env *validationEnv) (ex
 	// Verify the referenced table exists.
 	table, ok := v.program.TableByName(expr.TableName)
 	if !ok {
+		if suggestion, ok := v.nearestTable(expr.TableName); ok {
+			return exprType{}, spanError(expr.Span, "lookup references unknown table %q; did you mean %q?", expr.TableName, suggestion)
+		}
 		return exprType{}, spanError(expr.Span, "lookup references unknown table %q", expr.TableName)
 	}
-	// Build a set of valid column names for subsequent checks.
-	colSet := make(map[string]struct{}, len(table.Columns))
+	// Build column lookup structures for subsequent checks.
+	colByName := make(map[string]ir.TableColumn, len(table.Columns))
 	for _, col := range table.Columns {
-		colSet[col.Name] = struct{}{}
+		colByName[col.Name] = col
 	}
-	// Validate the where clause — must be boolean.
+	// Validate the where clause — must be boolean, with table columns in scope.
 	if expr.Where != 0 {
-		if err := v.validateCondition(expr.Where, env, "lookup "+expr.TableName); err != nil {
+		whereEnv := env.clone()
+		for _, col := range table.Columns {
+			whereEnv.bind(col.Name, bindingInfo{
+				typ: exprType{Base: col.Type.Base, Dimension: col.Type.Dimension},
+			})
+		}
+		if err := v.validateCondition(expr.Where, whereEnv, "lookup "+expr.TableName); err != nil {
 			return exprType{}, err
 		}
 	}
 	// Validate the sort column.
 	if expr.SortCol != "" {
-		if _, ok := colSet[expr.SortCol]; !ok {
+		if _, ok := colByName[expr.SortCol]; !ok {
 			return exprType{}, spanError(expr.Span, "lookup %s: sort column %q is not a valid column name",
 				expr.TableName, expr.SortCol)
 		}
 	}
-	// Validate the else keys.
-	for _, key := range expr.ElseKeys {
-		if _, ok := colSet[key]; !ok {
+	// Validate the else keys and values.
+	for i, key := range expr.ElseKeys {
+		col, ok := colByName[key]
+		if !ok {
 			return exprType{}, spanError(expr.Span, "lookup %s: else key %q is not a valid column name",
 				expr.TableName, key)
+		}
+		if i < len(expr.ElseVals) {
+			valType, err := v.validateExpr(expr.ElseVals[i], env)
+			if err != nil {
+				return exprType{}, err
+			}
+			field := ir.SchemaField{Name: col.Name, Type: col.Type, Required: true}
+			if !assignableToField(valType, field) {
+				valExpr := v.program.Expr(expr.ElseVals[i])
+				span := expr.Span
+				if valExpr != nil {
+					span = valExpr.Span
+				}
+				return exprType{}, spanError(span, "lookup %s: else key %q expects %s, got %s",
+					expr.TableName, key, fieldTypeString(field), valType.String())
+			}
 		}
 	}
 	// Warn if no else is provided.

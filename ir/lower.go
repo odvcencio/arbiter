@@ -11,6 +11,17 @@ import (
 
 // Lower converts a parsed Arbiter CST into the shared in-process IR.
 func Lower(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language) (*Program, error) {
+	return lower(root, source, lang, false)
+}
+
+// LowerChecked is Lower for callers that have already run
+// CheckSourceCoverage on the same root and source. It skips the coverage
+// check inside Lower, so that pass does not run twice.
+func LowerChecked(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language) (*Program, error) {
+	return lower(root, source, lang, true)
+}
+
+func lower(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language, checked bool) (*Program, error) {
 	if root == nil {
 		return nil, fmt.Errorf("nil root node")
 	}
@@ -20,15 +31,17 @@ func Lower(root *gotreesitter.Node, source []byte, lang *gotreesitter.Language) 
 	if root.HasError() {
 		return nil, fmt.Errorf("parse errors in arbiter source")
 	}
-	if err := checkSource(root, source, lang, true); err != nil {
-		return nil, err
+	if !checked {
+		if err := checkSource(root, source, lang, true); err != nil {
+			return nil, err
+		}
 	}
 
 	l := lowerer{
-		source:     source,
-		lang:       lang,
-		program:    &Program{},
-		constNames: make(map[string]struct{}),
+		source:  source,
+		lang:    lang,
+		program: &Program{},
+		// constNames stays nil until collectConstNames finds a const.
 	}
 
 	l.collectConstNames(root)
@@ -99,6 +112,9 @@ func (l *lowerer) collectConstNames(root *gotreesitter.Node) {
 		nameNode := child.ChildByFieldName("name", l.lang)
 		if nameNode == nil {
 			continue
+		}
+		if l.constNames == nil {
+			l.constNames = make(map[string]struct{})
 		}
 		l.constNames[l.text(nameNode)] = struct{}{}
 	}
@@ -1563,13 +1579,14 @@ func (l *lowerer) lowerExpr(n *gotreesitter.Node, scope *scope) ExprID {
 
 func (l *lowerer) lowerCallExpr(n *gotreesitter.Node, scope *scope) ExprID {
 	funcName := ""
-	if fnNode := n.ChildByFieldName("function", l.lang); fnNode != nil {
+	fnNode := n.ChildByFieldName("function", l.lang)
+	if fnNode != nil {
 		funcName = l.text(fnNode)
 	}
 	var args []ExprID
 	for i := 0; i < int(n.NamedChildCount()); i++ {
 		child := n.NamedChild(i)
-		if child.Type(l.lang) == "identifier" && l.text(child) == funcName {
+		if fnNode != nil && child.StartByte() == fnNode.StartByte() && child.EndByte() == fnNode.EndByte() {
 			continue
 		}
 		args = append(args, l.lowerExpr(child, scope))

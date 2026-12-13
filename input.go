@@ -36,6 +36,9 @@ func resolveInputPath(input *ir.InputSchema, path string) (*resolvedField, error
 		// .proto) rejects it; an open in-source input{} block lets existing
 		// permissive logic handle it.
 		if input.Closed {
+			if suggestion, ok := nearestSchemaPath(path, input.Fields); ok {
+				return nil, fmt.Errorf("%q not declared in input schema; did you mean %q?", path, suggestion)
+			}
 			return nil, fmt.Errorf("%q not declared in input schema", path)
 		}
 		return nil, nil
@@ -67,11 +70,62 @@ func resolveInputPath(input *ir.InputSchema, path string) (*resolvedField, error
 			}
 		}
 		if !found {
+			if suggestion, ok := nearestChildField(part, current.Children); ok {
+				prefix := strings.Join(parts[:len(parts)-1], ".")
+				for k := range parts[1:] {
+					if parts[k+1] == part {
+						prefix = strings.Join(parts[:k+1], ".")
+						break
+					}
+				}
+				return nil, fmt.Errorf("%q not declared in input schema; did you mean %q?", path, prefix+"."+suggestion)
+			}
 			return nil, fmt.Errorf("%q not declared in input schema", path)
 		}
 	}
 
 	return &resolvedField{typ: current.Type, optional: optional}, nil
+}
+
+func nearestSchemaPath(target string, fields []ir.SchemaField) (string, bool) {
+	var candidates []string
+	var collect func(prefix string, list []ir.SchemaField)
+	collect = func(prefix string, list []ir.SchemaField) {
+		for i := range list {
+			name := list[i].Name
+			if prefix != "" {
+				name = prefix + "." + name
+			}
+			candidates = append(candidates, name)
+			if len(list[i].Children) > 0 {
+				collect(name, list[i].Children)
+			}
+		}
+	}
+	collect("", fields)
+	return nearestNameCandidate(target, candidates)
+}
+
+func nearestChildField(target string, children []ir.SchemaField) (string, bool) {
+	candidates := make([]string, len(children))
+	for i := range children {
+		candidates[i] = children[i].Name
+	}
+	return nearestNameCandidate(target, candidates)
+}
+
+func nearestNameCandidate(target string, candidates []string) (string, bool) {
+	best := ""
+	bestDistance := 3
+	for _, candidate := range candidates {
+		d := editDistance(target, candidate)
+		if d > 2 || d >= bestDistance {
+			continue
+		}
+		bestDistance = d
+		best = candidate
+	}
+	return best, best != ""
 }
 
 // mergeInjectedInputSchema folds an externally-supplied input schema (e.g.

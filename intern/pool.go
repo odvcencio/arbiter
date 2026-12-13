@@ -43,13 +43,36 @@ type Pool struct {
 	err      error
 }
 
-// NewPool creates an empty constant pool.
+// NewPool creates an empty constant pool. The number and decimal indexes
+// are allocated lazily on first use, so pools that only hold strings do not
+// pay for maps they never populate.
 func NewPool() *Pool {
 	return &Pool{
 		strIndex: make(map[string]uint16),
-		numIndex: make(map[float64]uint16),
-		decIndex: make(map[string]uint16),
 	}
+}
+
+// NewPoolWithCap creates an empty pool with room for roughly strCap strings
+// and numCap numbers. Negative capacities are treated as zero. The decimal
+// index stays lazy regardless of the requested capacities.
+func NewPoolWithCap(strCap, numCap int) *Pool {
+	if strCap < 0 {
+		strCap = 0
+	}
+	if numCap < 0 {
+		numCap = 0
+	}
+	p := &Pool{
+		strIndex: make(map[string]uint16, strCap),
+	}
+	if strCap > 0 {
+		p.strings = make([]string, 0, strCap)
+	}
+	if numCap > 0 {
+		p.numbers = make([]float64, 0, numCap)
+		p.numIndex = make(map[float64]uint16, numCap)
+	}
+	return p
 }
 
 // String interns a string and returns its index.
@@ -72,6 +95,9 @@ func (p *Pool) AppendString(s string) uint16 {
 	}
 	idx := uint16(len(p.strings))
 	p.strings = append(p.strings, s)
+	if p.strIndex == nil {
+		p.strIndex = make(map[string]uint16)
+	}
 	p.strIndex[s] = idx
 	return idx
 }
@@ -90,6 +116,9 @@ func (p *Pool) Number(n float64) uint16 {
 	}
 	idx := uint16(len(p.numbers))
 	p.numbers = append(p.numbers, n)
+	if p.numIndex == nil {
+		p.numIndex = make(map[float64]uint16)
+	}
 	p.numIndex[n] = idx
 	return idx
 }
@@ -109,6 +138,9 @@ func (p *Pool) Decimal(v dec.Value) uint16 {
 	}
 	idx := uint16(len(p.decimals))
 	p.decimals = append(p.decimals, v)
+	if p.decIndex == nil {
+		p.decIndex = make(map[string]uint16)
+	}
 	p.decIndex[key] = idx
 	return idx
 }

@@ -85,6 +85,7 @@ type layout struct {
 	leaves      map[string]accessor
 	memories    []memoryField
 	unsupported map[string]string // path -> Go type
+	hasIndirect bool
 }
 
 type memoryField struct {
@@ -135,7 +136,12 @@ func (s *Struct[T]) Set(v *T) vm.DataContext {
 		s.cur, s.base, s.set = reflect.Value{}, nil, false
 		return &s.bound
 	}
-	s.cur, s.base, s.set = reflect.ValueOf(v).Elem(), unsafe.Pointer(v), true
+	if s.lay.hasIndirect {
+		s.cur = reflect.ValueOf(v).Elem()
+	} else {
+		s.cur = reflect.Value{}
+	}
+	s.base, s.set = unsafe.Pointer(v), true
 	return &s.bound
 }
 
@@ -320,6 +326,20 @@ func layoutOf(t reflect.Type) *layout {
 	}
 	lay := &layout{leaves: map[string]accessor{}, unsupported: map[string]string{}}
 	walkStruct(t, "", nil, 0, true, lay, 0)
+	for _, a := range lay.leaves {
+		if !a.direct {
+			lay.hasIndirect = true
+			break
+		}
+	}
+	if !lay.hasIndirect {
+		for _, m := range lay.memories {
+			if !m.direct {
+				lay.hasIndirect = true
+				break
+			}
+		}
+	}
 	cached, _ := layoutCache.LoadOrStore(t, lay)
 	return cached.(*layout)
 }

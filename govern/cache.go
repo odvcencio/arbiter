@@ -33,14 +33,8 @@ func NewRequestCache(segments *SegmentSet, ctx map[string]any) *RequestCache {
 		ctx = map[string]any{}
 	}
 	return &RequestCache{
-		segments:    segments,
-		ctx:         ctx,
-		nestedCtx:   NestDottedKeys(ctx),
-		segResults:  make(map[string]bool),
-		segErrs:     make(map[string]error),
-		ruleResults: make(map[string]bool),
-		flagResults: make(map[string]flagResult),
-		evalStack:   make(map[string]bool),
+		segments: segments,
+		ctx:      ctx,
 	}
 }
 
@@ -64,6 +58,9 @@ func (rc *RequestCache) Context() map[string]any {
 func (rc *RequestCache) NestedContext() map[string]any {
 	if rc == nil {
 		return nil
+	}
+	if rc.nestedCtx == nil {
+		rc.nestedCtx = NestDottedKeys(rc.ctx)
 	}
 	return rc.nestedCtx
 }
@@ -94,14 +91,20 @@ func (rc *RequestCache) EvalSegment(name string) (bool, string, error) {
 		}
 		return result, fmt.Sprintf("%s -> %v (cached)", name, result), nil
 	}
+	if rc.segResults == nil {
+		rc.segResults = make(map[string]bool, 4)
+	}
 	seg, ok := rc.segments.Get(name)
 	if !ok {
 		rc.segResults[name] = false
 		return false, fmt.Sprintf("segment %q not found", name), nil
 	}
-	matched, err := seg.EvalWithProfile(rc.nestedCtx, rc.profile)
+	matched, err := seg.EvalWithProfile(rc.NestedContext(), rc.profile)
 	if err != nil {
 		rc.segResults[name] = false
+		if rc.segErrs == nil {
+			rc.segErrs = make(map[string]error, 2)
+		}
 		rc.segErrs[name] = err
 		return false, fmt.Sprintf("segment %q error: %v", name, err), err
 	}
@@ -114,6 +117,9 @@ func (rc *RequestCache) RecordRuleResult(name string, matched bool) {
 	if rc == nil {
 		return
 	}
+	if rc.ruleResults == nil {
+		rc.ruleResults = make(map[string]bool, 8)
+	}
 	rc.ruleResults[name] = matched
 }
 
@@ -121,6 +127,9 @@ func (rc *RequestCache) RecordRuleResult(name string, matched bool) {
 func (rc *RequestCache) RecordFlagResult(key string, variant string, defaultVariant string) {
 	if rc == nil {
 		return
+	}
+	if rc.flagResults == nil {
+		rc.flagResults = make(map[string]flagResult, 4)
 	}
 	rc.flagResults[key] = flagResult{variant: variant, def: defaultVariant}
 }
@@ -158,7 +167,9 @@ func (rc *RequestCache) CheckPrerequisites(prereqs []string, arbitrace *Arbitrac
 func (rc *RequestCache) CheckPrerequisitesFor(scope, subject string, prereqs []string, arbitrace *Arbitrace) bool {
 	for _, prereq := range prereqs {
 		ok := rc.PrerequisiteMet(prereq)
-		arbitrace.AppendScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindRequires, prereq, "", ok, fmt.Sprintf("%s -> %v", prereq, ok))
+		if arbitrace != nil {
+			arbitrace.AppendScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindRequires, prereq, "", ok, fmt.Sprintf("%s -> %v", prereq, ok))
+		}
 		if !ok {
 			return false
 		}
@@ -182,12 +193,16 @@ func (rc *RequestCache) CheckExclusionsFor(scope, subject string, excludes []str
 	for _, excl := range excludes {
 		if _, evaluated := rc.ruleResults[excl]; !evaluated {
 			// Rule hasn't been evaluated yet — defer this rule until later
-			arbitrace.AppendDeferredScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindExcludes, excl, "", fmt.Sprintf("%s not yet evaluated", excl))
+			if arbitrace != nil {
+				arbitrace.AppendDeferredScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindExcludes, excl, "", fmt.Sprintf("%s not yet evaluated", excl))
+			}
 			return false
 		}
 		matched := rc.ruleResults[excl]
 		ok := !matched
-		arbitrace.AppendScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindExcludes, excl, "", ok, fmt.Sprintf("%s matched=%v", excl, matched))
+		if arbitrace != nil {
+			arbitrace.AppendScoped(ArbitracePhaseGovernance, scope, subject, ArbitraceKindExcludes, excl, "", ok, fmt.Sprintf("%s matched=%v", excl, matched))
+		}
 		if !ok {
 			return false
 		}
@@ -207,6 +222,9 @@ func (rc *RequestCache) HasCycle(name string) bool {
 func (rc *RequestCache) Enter(name string) {
 	if rc == nil {
 		return
+	}
+	if rc.evalStack == nil {
+		rc.evalStack = make(map[string]bool, 4)
 	}
 	rc.evalStack[name] = true
 }

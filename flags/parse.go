@@ -322,8 +322,10 @@ func validateSplitWeights(split []SplitBand) error {
 
 func compileInlineExpr(program *ir.Program, exprID ir.ExprID) (*govern.CompiledSegment, error) {
 	synthetic := &ir.Program{
-		Consts: program.Consts,
-		Exprs:  program.Exprs,
+		Consts:           program.Consts,
+		Tables:           program.Tables,
+		Exprs:            program.Exprs,
+		ValidatedRegexes: program.ValidatedRegexes,
 		Rules: []ir.Rule{
 			{
 				Name:         "__inline",

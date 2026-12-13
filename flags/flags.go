@@ -178,11 +178,12 @@ func (f *Flags) ReloadFile(path string) error {
 func (f *Flags) Enabled(flag string, ctx map[string]any) bool {
 	f.mu.RLock()
 	def, ok := f.defs[flag]
+	segments := f.segments
 	f.mu.RUnlock()
 	if !ok {
 		return false
 	}
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	v := f.evalVariantName(def, rc, nil, "", nil)
 	if def.Type == FlagBoolean {
 		return v == "true"
@@ -194,11 +195,12 @@ func (f *Flags) Enabled(flag string, ctx map[string]any) bool {
 func (f *Flags) Variant(flag string, ctx map[string]any) ServedVariant {
 	f.mu.RLock()
 	def, ok := f.defs[flag]
+	segments := f.segments
 	f.mu.RUnlock()
 	if !ok {
 		return ServedVariant{}
 	}
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	name := f.evalVariantName(def, rc, nil, "", nil)
 	return f.resolveVariant(def, name)
 }
@@ -207,11 +209,12 @@ func (f *Flags) Variant(flag string, ctx map[string]any) ServedVariant {
 func (f *Flags) VariantName(flag string, ctx map[string]any) string {
 	f.mu.RLock()
 	def, ok := f.defs[flag]
+	segments := f.segments
 	f.mu.RUnlock()
 	if !ok {
 		return ""
 	}
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	return f.evalVariantName(def, rc, nil, "", nil)
 }
 
@@ -219,9 +222,10 @@ func (f *Flags) VariantName(flag string, ctx map[string]any) string {
 func (f *Flags) AllFlags(ctx map[string]any) map[string]ServedVariant {
 	f.mu.RLock()
 	defs := f.defs
+	segments := f.segments
 	f.mu.RUnlock()
 
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	result := make(map[string]ServedVariant, len(defs))
 	for key, def := range defs {
 		name := f.evalVariantName(def, rc, nil, "", nil)
@@ -315,6 +319,7 @@ func (f *Flags) Explain(flag string, ctx map[string]any) FlagEvaluation {
 
 	f.mu.RLock()
 	def, ok := f.defs[flag]
+	segments := f.segments
 	f.mu.RUnlock()
 
 	if !ok {
@@ -328,7 +333,7 @@ func (f *Flags) Explain(flag string, ctx map[string]any) FlagEvaluation {
 	}
 
 	trace := &govern.Arbitrace{}
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	name := f.evalVariantName(def, rc, trace, "", nil)
 
 	reason := buildReason(def, name, trace.Steps)
@@ -348,18 +353,22 @@ func (f *Flags) Explain(flag string, ctx map[string]any) FlagEvaluation {
 func (f *Flags) VariantWithOverrides(bundleID, flag string, ctx map[string]any, view overrides.View) ServedVariant {
 	f.mu.RLock()
 	def, ok := f.defs[flag]
+	segments := f.segments
 	f.mu.RUnlock()
 	if !ok {
 		return ServedVariant{}
 	}
-	rc := govern.NewRequestCache(f.segments, ctx)
+	rc := govern.NewRequestCache(segments, ctx)
 	name := f.evalVariantName(def, rc, nil, bundleID, view)
 	return f.resolveVariant(def, name)
 }
 
 // ExplainWithOverrides resolves a flag with explainability and runtime overrides.
 func (f *Flags) ExplainWithOverrides(bundleID, flag string, ctx map[string]any, view overrides.View) FlagEvaluation {
-	return f.explain(flag, govern.NewRequestCache(f.segments, ctx), bundleID, view)
+	f.mu.RLock()
+	segments := f.segments
+	f.mu.RUnlock()
+	return f.explain(flag, govern.NewRequestCache(segments, ctx), bundleID, view)
 }
 
 // ExplainDecision resolves a flag and its prerequisites using one snapshot.
@@ -367,8 +376,11 @@ func (f *Flags) ExplainDecision(flag string, decision govern.DecisionSnapshot) F
 	if decision.EvalTime().IsZero() {
 		return FlagEvaluation{Flag: flag, IsDefault: true, Reason: "missing decision snapshot"}
 	}
+	f.mu.RLock()
+	segments := f.segments
+	f.mu.RUnlock()
 	bundleID, view := decision.Overrides()
-	return f.explain(flag, decision.RequestCache(f.segments), bundleID, view)
+	return f.explain(flag, decision.RequestCache(segments), bundleID, view)
 }
 
 func (f *Flags) explain(flag string, rc *govern.RequestCache, bundleID string, view overrides.View) FlagEvaluation {
@@ -455,7 +467,9 @@ func (f *Flags) evalVariantName(def *FlagDef, rc *govern.RequestCache, trace *go
 func (f *Flags) prerequisitesMet(def *FlagDef, rc *govern.RequestCache, trace *govern.Arbitrace, bundleID string, view overrides.View) bool {
 	for _, prereq := range def.Prerequisites {
 		passed := f.prerequisitePassed(prereq, rc, bundleID, view)
-		trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeFlag, def.Key, govern.ArbitraceKindRequires, prereq, "", passed, fmt.Sprintf("%s -> %v", prereq, passed))
+		if trace != nil {
+			trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeFlag, def.Key, govern.ArbitraceKindRequires, prereq, "", passed, fmt.Sprintf("%s -> %v", prereq, passed))
+		}
 		if !passed {
 			return false
 		}
@@ -480,7 +494,10 @@ func (f *Flags) prerequisitePassed(name string, rc *govern.RequestCache, bundleI
 }
 
 func (f *Flags) ruleMatches(flagKey string, ruleIndex int, rule FlagRule, rc *govern.RequestCache, trace *govern.Arbitrace) bool {
-	subject := flagRuleSubject(flagKey, ruleIndex)
+	var subject string
+	if trace != nil {
+		subject = flagRuleSubject(flagKey, ruleIndex)
+	}
 	if !govern.RecordActiveWindow(trace, rc.EvalTime(), govern.ArbitraceScopeFlagRule, subject, "", rule.HasActiveFrom, rule.ActiveFromUnixNano, rule.HasActiveUntil, rule.ActiveUntilUnixNano) {
 		return false
 	}
@@ -489,22 +506,28 @@ func (f *Flags) ruleMatches(flagKey string, ruleIndex int, rule FlagRule, rc *go
 		// default), so a segment runtime error is surfaced in the trace
 		// detail rather than as a Go error; it still yields segOK=false.
 		segOK, detail, _ := rc.EvalSegment(rule.SegmentName)
-		trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindSegment, rule.SegmentName, "", segOK, detail)
+		if trace != nil {
+			trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindSegment, rule.SegmentName, "", segOK, detail)
+		}
 		if !segOK {
 			return false
 		}
 	}
 	if rule.CompiledInline != nil {
 		matched, err := rule.CompiledInline.Eval(rc.NestedContext())
-		detail := fmt.Sprintf("%s -> %v", rule.InlineExpr, matched)
-		if err != nil {
-			detail = fmt.Sprintf("%s error: %v", rule.InlineExpr, err)
+		if trace != nil {
+			detail := fmt.Sprintf("%s -> %v", rule.InlineExpr, matched)
+			if err != nil {
+				detail = fmt.Sprintf("%s error: %v", rule.InlineExpr, err)
+			}
+			trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindCondition, "", "inline condition", matched, detail)
 		}
-		trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindCondition, "", "inline condition", matched, detail)
 		return matched
 	}
 	if rule.SegmentName == "" {
-		trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindCondition, "", "inline condition", false, "no segment or inline condition")
+		if trace != nil {
+			trace.AppendScoped(govern.ArbitracePhaseMatch, govern.ArbitraceScopeFlagRule, subject, govern.ArbitraceKindCondition, "", "inline condition", false, "no segment or inline condition")
+		}
 		return false
 	}
 	return true
@@ -515,8 +538,10 @@ func (f *Flags) rolloutAllows(flagKey string, ruleIndex int, rule FlagRule, rc *
 	if spec == nil {
 		return true
 	}
-	decision := govern.DecidePercentRollout(*spec, rc.Context())
-	trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeFlagRule, flagRuleSubject(flagKey, ruleIndex), govern.ArbitraceKindRollout, spec.Namespace, spec.CheckLabel(), decision.Allowed, decision.Detail())
+	decision := govern.DecidePercentRollout(*spec, rc.NestedContext())
+	if trace != nil {
+		trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeFlagRule, flagRuleSubject(flagKey, ruleIndex), govern.ArbitraceKindRollout, spec.Namespace, spec.CheckLabel(), decision.Allowed, decision.Detail())
+	}
 	return decision.Allowed
 }
 
@@ -532,19 +557,21 @@ func (f *Flags) assignVariant(flagKey string, ruleIndex int, rule FlagRule, rc *
 	if namespace == "" {
 		namespace = govern.AutoRolloutNamespace(bundleID, fmt.Sprintf("flag:%s:rule:%d:split", flagKey, ruleIndex))
 	}
-	subjectKey := flagRuleSubject(flagKey, ruleIndex)
-	subjectValue, ok := govern.RolloutSubject(rc.Context(), subject)
+	subjectValue, ok := govern.RolloutSubject(rc.NestedContext(), subject)
 	if !ok {
-		trace.AppendScoped(
-			govern.ArbitracePhaseEffect,
-			govern.ArbitraceScopeFlagRule,
-			subjectKey,
-			govern.ArbitraceKindSplit,
-			namespace,
-			fmt.Sprintf(`split by %s namespace %q`, subject, namespace),
-			false,
-			fmt.Sprintf("subject_key=%s missing, resolution=%d", subject, govern.RolloutResolution),
-		)
+		if trace != nil {
+			subjectKey := flagRuleSubject(flagKey, ruleIndex)
+			trace.AppendScoped(
+				govern.ArbitracePhaseEffect,
+				govern.ArbitraceScopeFlagRule,
+				subjectKey,
+				govern.ArbitraceKindSplit,
+				namespace,
+				fmt.Sprintf(`split by %s namespace %q`, subject, namespace),
+				false,
+				fmt.Sprintf("subject_key=%s missing, resolution=%d", subject, govern.RolloutResolution),
+			)
+		}
 		return "", false
 	}
 	bucket := govern.RolloutBucket(namespace, subjectValue)
@@ -554,34 +581,39 @@ func (f *Flags) assignVariant(flagKey string, ruleIndex int, rule FlagRule, rc *
 		start    uint16
 	)
 	for i, band := range rule.Split {
-		end := start + band.WeightBps - 1
-		if i > 0 {
-			bands.WriteString(",")
+		if trace != nil {
+			end := start + band.WeightBps - 1
+			if i > 0 {
+				bands.WriteString(",")
+			}
+			bands.WriteString(fmt.Sprintf("%s:%d-%d", band.Variant, start, end))
 		}
-		bands.WriteString(fmt.Sprintf("%s:%d-%d", band.Variant, start, end))
 		if assigned == "" && bucket < start+band.WeightBps {
 			assigned = band.Variant
 		}
 		start += band.WeightBps
 	}
-	trace.AppendScoped(
-		govern.ArbitracePhaseEffect,
-		govern.ArbitraceScopeFlagRule,
-		subjectKey,
-		govern.ArbitraceKindSplit,
-		assigned,
-		fmt.Sprintf(`split by %s namespace %q`, subject, namespace),
-		true,
-		fmt.Sprintf(
-			`subject_key=%s, subject=%q, namespace=%q, bucket=%d, assigned=%s, bands={%s}`,
-			subject,
-			subjectValue,
-			namespace,
-			bucket,
+	if trace != nil {
+		subjectKey := flagRuleSubject(flagKey, ruleIndex)
+		trace.AppendScoped(
+			govern.ArbitracePhaseEffect,
+			govern.ArbitraceScopeFlagRule,
+			subjectKey,
+			govern.ArbitraceKindSplit,
 			assigned,
-			bands.String(),
-		),
-	)
+			fmt.Sprintf(`split by %s namespace %q`, subject, namespace),
+			true,
+			fmt.Sprintf(
+				`subject_key=%s, subject=%q, namespace=%q, bucket=%d, assigned=%s, bands={%s}`,
+				subject,
+				subjectValue,
+				namespace,
+				bucket,
+				assigned,
+				bands.String(),
+			),
+		)
+	}
 	return assigned, true
 }
 

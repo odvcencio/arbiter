@@ -781,3 +781,49 @@ func Compile(source []byte) (*Program, error) {
 	}
 	return NewProgram(base.Program, base.Segments)
 }
+
+func TestSyncFactsPreservesUnchangedFactTypesOnSameTimestamp(t *testing.T) {
+	program := mustCompiledProgram(t, []byte(`
+fact A { v: number }
+fact B { v: number }
+outcome Seen { key: string }
+
+expert rule MatchBoth {
+	when {
+		any a in facts.A { a.v > 0 }
+		and any b in facts.B { b.v > 0 }
+	}
+	then emit Seen { key: "both" }
+}
+`))
+
+	fixedNow := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	session := NewSession(program, nil, []Fact{
+		{Type: "A", Key: "a1", Fields: map[string]any{"v": 1.0}},
+		{Type: "B", Key: "b1", Fields: map[string]any{"v": 1.0}},
+	}, Options{Now: func() time.Time { return fixedNow }})
+
+	res1, err := session.Run(context.Background())
+	if err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	if len(res1.Outcomes) != 1 {
+		t.Fatalf("first Run outcomes = %d, want 1", len(res1.Outcomes))
+	}
+
+	// SyncFacts updates A and preserves B at the exact same timestamp.
+	if _, err := session.SyncFacts([]Fact{
+		{Type: "A", Key: "a1", Fields: map[string]any{"v": 2.0}},
+		{Type: "B", Key: "b1", Fields: map[string]any{"v": 1.0}},
+	}); err != nil {
+		t.Fatalf("SyncFacts: %v", err)
+	}
+
+	res2, err := session.Run(context.Background())
+	if err != nil {
+		t.Fatalf("second Run: %v", err)
+	}
+	if len(res2.Outcomes) != 1 {
+		t.Fatalf("second Run outcomes = %d, want 1 (unchanged fact type B must stay in factsView)", len(res2.Outcomes))
+	}
+}

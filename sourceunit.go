@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	gotreesitter "github.com/odvcencio/gotreesitter"
 	"m31labs.dev/arbiter/compiler"
@@ -14,6 +15,22 @@ import (
 	"m31labs.dev/arbiter/ir"
 	"m31labs.dev/arbiter/strategy"
 )
+
+var (
+	parserPoolMu   sync.Mutex
+	parserPoolLang *gotreesitter.Language
+	parserPoolVal  *gotreesitter.ParserPool
+)
+
+func parserPoolForLanguage(lang *gotreesitter.Language) *gotreesitter.ParserPool {
+	parserPoolMu.Lock()
+	defer parserPoolMu.Unlock()
+	if parserPoolVal == nil || parserPoolLang != lang {
+		parserPoolLang = lang
+		parserPoolVal = gotreesitter.NewParserPool(lang)
+	}
+	return parserPoolVal
+}
 
 // SourceUnit is one fully expanded .arb compilation unit loaded from disk.
 type SourceUnit struct {
@@ -289,7 +306,7 @@ func CompileParsed(parsed *ParsedSource) (*compiler.CompiledRuleset, error) {
 	if parsed == nil {
 		return nil, fmt.Errorf("nil parsed source")
 	}
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.LowerChecked(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +324,7 @@ func CompileFullParsed(parsed *ParsedSource) (*CompileResult, error) {
 	if parsed == nil {
 		return nil, fmt.Errorf("nil parsed source")
 	}
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.LowerChecked(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +343,7 @@ func CompileFile(path string, opts ...Option) (*Program, error) {
 		return nil, err
 	}
 
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.LowerChecked(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return nil, WrapFileError(unit, err)
 	}
@@ -354,7 +371,7 @@ func CompileFileSource(path string, source []byte, opts ...Option) (*Program, er
 	if err != nil {
 		return nil, wrapRootPathError(absPath, err)
 	}
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.LowerChecked(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return nil, wrapRootPathError(absPath, err)
 	}
@@ -380,7 +397,7 @@ func CompileFullFile(path string) (*CompileResult, error) {
 		return nil, err
 	}
 
-	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
+	program, err := ir.LowerChecked(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return nil, WrapFileError(unit, err)
 	}
@@ -714,16 +731,15 @@ func parseTreeWithLanguage(source []byte, lang *gotreesitter.Language) (*gotrees
 	if err := checkSourceLimits(source); err != nil {
 		return nil, err
 	}
-	parser := gotreesitter.NewParser(lang)
-	tree, err := parser.Parse(source)
+	tree, err := parserPoolForLanguage(lang).Parse(source)
 	if err != nil {
 		tree.Release()
 		return nil, fmt.Errorf("parse: %w", err)
 	}
 	root := tree.RootNode()
 	// Recovery can wrap or drop whole declarations. Check token coverage
-	// first so the diagnostic points to the byte the parser could not read.
-	if err := ir.CheckSourceCoverage(root, source, lang); err != nil {
+	// with strict arithmetic-literal checks so LowerChecked does not repeat the pass.
+	if err := ir.CheckSourceCoverageStrict(root, source, lang); err != nil {
 		tree.Release()
 		return nil, coverageDiagnostic("", err)
 	}

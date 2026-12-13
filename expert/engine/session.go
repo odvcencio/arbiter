@@ -351,7 +351,7 @@ func (s *Session) applyIncomingSyncFacts(incoming map[string]map[string]Fact) (S
 			case !exists:
 				summary.Added++
 				summary.Changed = true
-			case changed || stableKey(current.Fields) != stableKey(fact.Fields):
+			case changed || !equalAny(current.Fields, fact.Fields):
 				summary.Updated++
 				summary.Changed = true
 			}
@@ -639,7 +639,7 @@ func (s *Session) upsertExternalFact(f Fact) (bool, error) {
 	if next.AssertedAt == 0 {
 		next.AssertedAt = s.currentUnix()
 	}
-	if current, ok := byKey[f.Key]; ok && stableKey(current.Fields) == stableKey(next.Fields) {
+	if current, ok := byKey[f.Key]; ok && equalAny(current.Fields, next.Fields) {
 		return false, nil
 	}
 
@@ -1752,7 +1752,7 @@ func sameFactIdentity(a, b Fact) bool {
 }
 
 func sameFactFields(a, b Fact) bool {
-	return stableKey(a.Fields) == stableKey(b.Fields)
+	return equalAny(a.Fields, b.Fields)
 }
 
 func preserveFactAssertion(next *Fact, prev Fact) {
@@ -1782,16 +1782,18 @@ func (s *Session) initEvalState() {
 }
 
 func (s *Session) refreshContextView(firstPass bool, dirtyFacts map[string]struct{}) {
-	s.ensureEvalRuntime()
+	rebuilt := s.ensureEvalRuntime()
 	s.syncEnvelopeContext()
-	dirtyFacts = factTypesToRefresh(firstPass, dirtyFacts, s.facts)
+	dirtyFacts = factTypesToRefresh(firstPass || rebuilt, dirtyFacts, s.facts)
 	s.refreshFactViews(dirtyFacts)
 }
 
-func (s *Session) ensureEvalRuntime() {
+func (s *Session) ensureEvalRuntime() bool {
 	if s.evalCtx == nil || s.factsView == nil || s.dc == nil || s.evaluator == nil {
 		s.initEvalState()
+		return true
 	}
+	return false
 }
 
 func factTypesToRefresh(firstPass bool, dirtyFacts map[string]struct{}, facts map[string]map[string]Fact) map[string]struct{} {
@@ -2043,4 +2045,57 @@ func stableKey(v any) string {
 		return fmt.Sprintf("%#v", v)
 	}
 	return string(b)
+}
+
+func equalAny(a, b any) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch av := a.(type) {
+	case bool:
+		bv, ok := b.(bool)
+		return ok && av == bv
+	case string:
+		bv, ok := b.(string)
+		return ok && av == bv
+	case float64:
+		bv, ok := b.(float64)
+		if ok {
+			return av == bv
+		}
+	case int:
+		bv, ok := b.(int)
+		if ok {
+			return av == bv
+		}
+	case int64:
+		bv, ok := b.(int64)
+		if ok {
+			return av == bv
+		}
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for k, val := range av {
+			bval, exists := bv[k]
+			if !exists || !equalAny(val, bval) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if !equalAny(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return stableKey(a) == stableKey(b)
 }
