@@ -2,7 +2,7 @@
 
 ## What This Is
 
-Arbiter is a compact language for governed outcomes. The compiler (this repo) is written in Go. It compiles `.arb` files to bytecode and evaluates them via a VM. Four evaluation modes: stateless eval, feature flags, expert inference (forward-chaining), and continuous arbiters (always-on workflows). Module path: `github.com/odvcencio/arbiter`.
+Arbiter is a compact language for governed outcomes. The compiler (this repo) is written in Go. It compiles `.arb` files to bytecode and evaluates them via a VM. Four evaluation modes: stateless eval, feature flags, expert inference (forward-chaining), and continuous arbiters (always-on workflows). Module path: `m31labs.dev/arbiter`.
 
 For agents helping someone use Arbiter as a dependency, read the canonical skill first: [using-arbiter](https://github.com/odvcencio/m31labs-skills/blob/main/skills/using-arbiter/SKILL.md).
 
@@ -51,7 +51,7 @@ go run ./cmd/arbiter check testdata/fraud.arb   # validate a rule file
 | `flags/` | Feature flag resolution |
 | `dataplane/` | Data plane and fact sources |
 | `cmd/arbiter/` | CLI (check, compile, eval, diff, replay, serve, etc.) |
-| `sdks/` | Node, Python, Rust client SDKs |
+| `sdks/` | TypeScript (in-process WASM), Python, Rust client SDKs |
 | `examples/` | Example `.arb` files |
 
 ## Prose: Plain language

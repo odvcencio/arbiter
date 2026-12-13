@@ -323,10 +323,8 @@ func (d *analysisDoc) findImportCandidates(qualifier, target string) []string {
 		if module == nil {
 			return nil
 		}
-		if _, ok := module.RuleByName(target); !ok {
-			if _, ok := module.FlagByName(target); !ok {
-				return nil
-			}
+		if !moduleDeclaresImportCandidate(module, target) {
+			return nil
 		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
@@ -342,6 +340,31 @@ func (d *analysisDoc) findImportCandidates(qualifier, target string) []string {
 	})
 	sort.Strings(candidates)
 	return candidates
+}
+
+// moduleDeclaresImportCandidate reports whether a module declares the
+// target name as a rule, flag, template, or table — the declaration
+// kinds an import quick fix can reasonably offer to import (for example
+// `risk.HighRisk(...)` template calls and `lookup risk.limits`).
+func moduleDeclaresImportCandidate(module *ir.Program, target string) bool {
+	if module == nil {
+		return false
+	}
+	if _, ok := module.RuleByName(target); ok {
+		return true
+	}
+	if _, ok := module.FlagByName(target); ok {
+		return true
+	}
+	if _, ok := module.TableByName(target); ok {
+		return true
+	}
+	for _, tpl := range module.Templates {
+		if tpl.Name == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *analysisDoc) loadModule(path string) *ir.Program {
@@ -569,6 +592,9 @@ func zeroValueText(fieldType ir.FieldType) string {
 		if fieldType.Dimension == "" {
 			return "0"
 		}
+		if fieldType.Dimension == "percentage" {
+			return "0 pct"
+		}
 		if units.KnownDimension(fieldType.Dimension) {
 			symbols := units.SymbolsForDimension(fieldType.Dimension)
 			if len(symbols) > 0 {
@@ -577,7 +603,7 @@ func zeroValueText(fieldType ir.FieldType) string {
 		}
 		return "0 " + fieldType.Dimension
 	case "timestamp":
-		return `"1970-01-01T00:00:00Z"`
+		return "1970-01-01T00:00:00Z"
 	default:
 		return "null"
 	}

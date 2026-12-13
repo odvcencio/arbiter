@@ -1,19 +1,17 @@
 # Arbiter Language for VS Code
 
-Minimal editor support for `.arb` files:
+Full editor support for `.arb` files powered by `arbiter-lsp` (v1.0.0), with automatic fallback to `arbiter check` when `arbiter-lsp` is not on `PATH`:
 
-- syntax highlighting
-- `arbiter check` diagnostics on open/save
-- `Arbiter: Check Current File` command
-- comment toggling with `#`
-- bracket pairing and folding
-- starter snippets for rules, expert rules, segments, flags, and includes
+- syntax highlighting, bracket pairing, folding, and `#` / `//` / `/* */` comments
+- semantic highlighting (facts, outcomes, tables, member paths, module prefixes)
+- diagnostics (including multi-file imported-module errors), hover docs, and completions
+- go-to-definition, find references, whole-word rename, and document symbols
+- canonical formatting (`format-on-save` enabled by default for `[arbiter]`) and code actions
+- `Arbiter: Check Current File` command and starter snippets
 
 ## Local install
 
 1. Install `vsce` if needed: `npm install -g @vscode/vsce`
 2. Package the extension from this directory: `vsce package`
-3. Install the generated `.vsix`: `code --install-extension arbiter-language-0.8.0.vsix`
-4. Ensure the `arbiter` CLI is on `PATH`, or set `arbiter.cliPath` in VS Code settings
-
-Diagnostics come from `arbiter check`, so included files report their real source paths and line numbers. This package is still intentionally small: it does not provide hover docs, completions, or live evaluation.
+3. Install the generated `.vsix`: `code --install-extension arbiter-language-1.0.0.vsix`
+4. Ensure `arbiter-lsp` (or `arbiter` CLI for CLI-only diagnostics) is on `PATH`, or configure `arbiter.lspPath` / `arbiter.cliPath` in VS Code settings (set `arbiter.lspPath` to `""` to force CLI-only checks).

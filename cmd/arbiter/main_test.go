@@ -821,3 +821,40 @@ func newStatusCatalogTestTargetWithContract(t *testing.T, surface string, contra
 	})
 	return lis.Addr().String()
 }
+
+func TestCLIHelpAndVersionExitZero(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"check", "--help"},
+		{"--version"},
+		{"-v"},
+		{"version"},
+	} {
+		if err := run(args); err != nil {
+			t.Fatalf("run(%v) returned error: %v", args, err)
+		}
+	}
+}
+
+func TestFormatCLIErrorIncludesSourceSnippetWhenFileExists(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rules.arb")
+	if err := os.WriteFile(path, []byte("rule Broken {\n    when { order.totla > 10 }\n    then Allow {}\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := &arbiter.DiagnosticError{
+		File:    path,
+		Line:    2,
+		Column:  12,
+		Message: `"order.totla" not declared in input schema`,
+	}
+	formatted := formatCLIError(err)
+	if !strings.HasPrefix(formatted, path+`:2:12: "order.totla" not declared in input schema`) {
+		t.Fatalf("unexpected diagnostic prefix: %q", formatted)
+	}
+	if !strings.Contains(formatted, "2 |     when { order.totla > 10 }") || !strings.Contains(formatted, "^") {
+		t.Fatalf("expected source snippet and caret, got:\n%s", formatted)
+	}
+}

@@ -1,6 +1,6 @@
 # Arbiter Language Specification
 
-Version: 0.8.0
+Version: 1.17.0
 Status: Canonical reference for frozen semantics and provisional surface area.
 
 ---
@@ -17,21 +17,20 @@ must produce identical results for identical inputs.
 #### 1.1 `rule`
 
 ```
-rule <Name> [priority <N>] {
+rule <Name> [priority <N>] [(tag|tags) <string>]* {
     [kill_switch]
-    [active_from <timestamp>]
-    [active_until <timestamp>]
-    [requires <RuleName>]*
-    [excludes <RuleName>]*
+    [[requires <RuleName>] | [excludes <RuleName>] | [active_from <timestamp>] | [active_until <timestamp>]]*
     [rollout [percent] <N> [by <subject>] [namespace <string>]]
-    when [segment <SegmentName>] { <expr> }
-    then <ActionName> { [<key>: <expr>]* }
-    [otherwise <ActionName> { [<key>: <expr>]* }]
+    (when [segment <SegmentName>] { [let <name> = <expr>]* <expr> } | when segment <SegmentName>)
+    then <ActionName> { [let <name> = <expr>]* [<key>: <expr>]* }
+    [otherwise <ActionName> { [let <name> = <expr>]* [<key>: <expr>]* }]
 }
 ```
 
 - **priority**: integer metadata carried on match results. Does NOT affect
   evaluation order; rules always evaluate top-to-bottom.
+- **tag / tags**: string tag(s) (comma-separated in `tags` strings or repeated
+  clauses) used for selective rule evaluation via `WithTags`.
 - **kill_switch**: bypasses the rule during governed evaluation.
 - **active_from / active_until**: structural stateless eligibility window.
   `active_from` is inclusive; `active_until` is exclusive. If `__now` is not
@@ -41,28 +40,31 @@ rule <Name> [priority <N>] {
 - **excludes**: if the named rule was evaluated and matched, this rule is
   skipped. If not yet evaluated, this rule is deferred (treated as not matched,
   but recorded as `disposition=deferred` in the arbitrace).
-- **when**: condition block. May combine a named segment and an inline
-  expression; both must be true.
-- **then/otherwise**: action produced on match/non-match. `otherwise` only
-  fires during governed evaluation.
+- **when**: condition block. Supports an inline expression (`when { ... }`),
+  segment plus inline expression (`when segment <Seg> { ... }`), or segment-only
+  shorthand (`when segment <Seg>`). Local `let` bindings (`let x = <expr>` or
+  `let row = lookup ...`) may precede the body expression.
+- **then/otherwise**: action produced on match/non-match, with optional local
+  `let` bindings before parameter assignments. `otherwise` only fires during
+  governed evaluation.
 - **rollout**: percent-based progressive delivery (see 4.2).
 
 #### 1.2 `expert rule`
 
 ```
-expert rule <Name> [priority <N>] [per_fact] [cooldown <dur>] [debounce <dur>] {
+expert rule <Name> [priority <N>] [per_fact] [cooldown <dur>] [debounce <dur>] [(tag|tags) <string>]* {
     [kill_switch] [no_loop] [stable]
-    [requires <RuleName>]* [excludes <RuleName>]*
+    [[requires <RuleName>] | [excludes <RuleName>]]*
     [activation_group <GroupName>]
+    [rollout [percent] <N> [by <subject>] [namespace <string>]]
     when [segment <Seg>] {
         [let <name> = <expr>]*
         <expr> | <binding-clause>
-    } [for <dur>] [within <dur>] [stable_for <N> cycles]
+    } [for <dur> | within <dur> | stable_for <N> cycles]
     then <assert|emit|retract|modify> <Schema> {
         [<key>: <expr>]*
         [set { [<key>: <expr>]* }]   # modify only
     }
-    [rollout [percent] <N> [by <subject>] [namespace <string>]]
 }
 ```
 
@@ -86,18 +88,16 @@ expert rule <Name> [priority <N>] [per_fact] [cooldown <dur>] [debounce <dur>] {
 
 ```
 strategy <Name> returns <OutcomeSchema> {
-    when [segment <Seg>] { <expr> }
-        [kill_switch] [active_from <timestamp>] [active_until <timestamp>]
-        [rollout ...] then <Label> { [<key>: <expr>]* }
-    [when ... then <Label> { ... }]*
+    [[kill_switch] [active_from <timestamp>] [active_until <timestamp>] [rollout ...]
+     when [segment <Seg>] [{ [let <name> = <expr>]* <expr> }] then <Label> { [<key>: <expr>]* }]+
     [else <Label> { [<key>: <expr>]* }]
 }
 ```
 
 Ordered candidates; first match wins. `else` is unconditional fallback.
-Each candidate may have its own `kill_switch`, active window, and `rollout`.
-The `returns` clause names the outcome schema populated by the selected
-candidate.
+Each candidate may declare `kill_switch`, active window (`active_from` /
+`active_until`), and `rollout` before its `when` clause. The `returns` clause
+names the outcome schema populated by the selected candidate.
 
 #### 1.4 `flag`
 
@@ -107,9 +107,9 @@ flag <Name> [type boolean|multivariate] [default <value>] [kill_switch] {
     [requires <FlagName>]*
     [variant <string> { [<key>: <expr>]* }]*
     [defaults { [<key>: <expr>]* }]
-    [[active_from <timestamp>] [active_until <timestamp>]
-     when <segment|{expr}|segment{expr}> [rollout ...] then <variant>
-        | split [by <subject>] [namespace <string>] { [<variant>: <weight>]* }
+    [[else] [active_from <timestamp>] [active_until <timestamp>] [rollout ...]
+     when (<segment> | {<expr>} | <segment> {<expr>})
+     (then <variant> | split [by <subject>] [namespace <string>] { [<variant>: <weight>]* })
     ]*
 }
 ```
@@ -202,6 +202,66 @@ include "<path>"
 ```
 
 Textual inclusion. Path resolved relative to the including file's directory.
+
+#### 1.13 `input`
+
+```
+input { [<field>[?]: <input_type> | { ... }]* }
+input from proto "<path.proto|descriptor.binpb>" message "<pkg.Message>"
+input from go "<path.go>" type "<StructName>"
+```
+
+Declares the input context schema for compile-time field and type checking.
+Supports inline nested schemas, `.proto` / protobuf `FileDescriptorSet`
+bindings, and Go struct AST bindings (resolved by `arb:"..."` tags or field
+names). Schema types include `string`, `number`, `decimal`, `bool`/`boolean`,
+`timestamp`, `number<dim>`, `decimal<currency>`, and `list<T>`.
+
+#### 1.14 `table` and `lookup`
+
+```
+table <Name> {
+    <col1>: <type1> | <col2>: <type2> | ...
+    <literal>       | <literal>       | ...
+}
+```
+
+Data-driven decision tables compiled into `CompiledRuleset.Tables`. Table
+cells accept literal `number`, `string`, `bool`, and `decimal` values. Rules and
+`let` bindings query tables via:
+
+```
+let row = lookup <table> [where <expr>] [order by <col> (asc|desc)] [else { <col>: <expr> ... }]
+```
+
+Ordered lookups on a numeric, decimal, string, or boolean column use compiled
+binary search; unordered lookups scan rows linearly.
+
+#### 1.15 `import` and Modules (`arbiter.toml`)
+
+```
+import "<path_or_module>" [as <alias>]
+```
+
+Imports declarations from another module resolved relative to the file or via
+an `arbiter.toml` manifest (`[package]`, `[dependencies]`). Imported rules,
+segments, flags, schemas, constants, and templates are referenced with
+`<alias>.<Name>` (or `<Name>` when unaliased, if unambiguous).
+
+#### 1.16 `tag` / `tags`
+
+Top-level `tag "<name>"` / `tags "<a,b>"` declarations or per-rule
+`tag "<name>"` / `tags "<a,b>"` clauses attach tag metadata recorded in
+`CompiledRuleset.Tags` for selective evaluation (`WithTags`).
+
+#### 1.17 `template`
+
+```
+template <Name>(<param1>, <param2>, ...) = <expr>
+```
+
+Parameterized expression macro, inlined and substituted at each call site at
+compile time.
 
 ---
 
@@ -339,7 +399,7 @@ Cross-dimension comparison is a compile-time error when schemas are available.
 | time | ms, s, min, hr, d |
 | volume | mL, L, gal, fl_oz |
 | pressure | Pa, hPa, kPa, bar, psi, atm |
-| percentage | pct, % |
+| percentage | pct |
 | concentration | ppm, ppb |
 | area | mm2, cm2, m2, km2, ha, acre |
 | speed | m/s, km/h, mph, kn |
@@ -376,7 +436,7 @@ amd64, arm64 and js/wasm. The implementation guarantees this as follows:
   `FNMADD` or `FNMSUB` in an Arbiter function. The gRPC token-bucket limiter is
   the one allowlisted function; it never feeds rule evaluation.
 - `%` on floats calls `math.Mod`, and constant folding of `%` uses it too. In
-  Go 1.25.9 (the module's `go` line is 1.25) and 1.26.0, `math/mod.go` is pure Go
+  Go 1.25.9 and 1.26.x (the module's `go` line is 1.26.11), `math/mod.go` is pure Go
   and `math/stubs.go` sets `haveArchMod = false` on every GOARCH, so no target
   has an assembly path.
 - A NaN result of `+ - * / %` or a sum is replaced by `math.NaN()`, because the
@@ -562,9 +622,9 @@ Traces are deterministic given same .arb source, same context, same eval time.
 ```
 test "<name>" {
     given { <path>: <value> ... }
-    expect rule <RuleName> [matched|not_matched]
+    expect rule <RuleName> [matched|not matched]
     expect action <ActionName> { [<key>: <value>]* }
-    expect flag <FlagName> <variant>
+    expect flag <FlagName> == <variant>
     expect strategy <StrategyName> selected <Label> { [<key>: <value>]* }
 }
 ```
@@ -596,11 +656,22 @@ scenario "<name>" {
 #### 6.4 Field Assertions
 
 `field: value` (exact), `field: > N`, `field: >= N`, `field: < N`,
-`field: <= N`, `field: [N, M]` (between inclusive).
+`field: <= N`, and `field: between N M` (inclusive). Lists are exact
+values, including `[]`. A test can supply an empty list in a `given` block and
+assert one in an action, strategy result, fact, or outcome.
 
 #### 6.5 Negation
 
-`expect not outcome <Type> { ... }` -- asserts outcome was NOT produced.
+`expect no outcome <Type> { ... }` checks that no matching outcome was emitted.
+
+
+#### 6.6 Coverage
+
+Rule coverage counts matches and explicit rule expectations, including
+negative expectations. Strategy coverage counts the candidate selected by each
+strategy expectation and includes fallback candidates in the denominator.
+`arbiter test --threshold` uses the combined percentage of covered rules and
+selected strategy candidates.
 
 ---
 
@@ -612,7 +683,7 @@ Every instruction: **4 bytes** `[opcode:1B][flags:1B][arg:2B LE]`.
 
 #### 7.2 Opcodes
 
-54 opcodes:
+56 opcodes:
 
 | Category | Opcodes |
 |----------|---------|
@@ -629,13 +700,15 @@ Every instruction: **4 bytes** `[opcode:1B][flags:1B][arg:2B LE]`.
 | Rule (1) | RuleMatch |
 | Aggregate (3) | AggBegin, AggAccum, AggEnd |
 | Local (1) | SetLocal |
+| Table (2) | Lookup, TableField |
 
 Iterator flags: any(0), all(1), none(2). Aggregate flags: sum(0), count(1), avg(2).
 
 #### 7.3 Constant Pool
 
 Deduplicated by value: strings (length-prefixed UTF-8), numbers (f64),
-decimals (text+unit pairs), lists (typed elements).
+decimals (text+unit pairs), lists (flattened `PoolValue` entries storing type
+tag, scalar fields, and slice `(ListIdx, ListLen)` into the pool).
 
 #### 7.4 Bundle Format
 
@@ -690,16 +763,19 @@ beyond filesystem/chain, error recovery on handler failure.
 
 ### LSP Feature Completeness
 
-Stable: diagnostics, completions, hover, go-to-definition.
-New/provisional: references, rename.
+Shipped: diagnostics, completions, hover, go-to-definition, references, rename,
+document symbols, formatting, semantic highlighting, code actions, multi-file
+diagnostics.
 
 ### SDK Ergonomics
 
-Generated gRPC/REST stubs stable. Higher-level typed wrappers may evolve.
+Generated gRPC/REST stubs and pure TypeScript in-process WASM runtime (`sdks/ts/`)
+are stable. Python and Rust gRPC SDKs are maintained under `sdks/`.
 
 ### Package / Module / Registry
 
-No package or module system. Registry for sharing bundles unspecified.
+Local `import` modules and `arbiter.toml` manifests are shipped. Remote package
+registry conventions remain unspecified.
 
 ### Include Resolution
 
@@ -707,8 +783,9 @@ Filesystem-relative: stable. HTTP, registry, remote sources: not implemented.
 
 ### Bundle Signing and Provenance
 
-Content hash (SHA-256) for integrity. Cryptographic signing and provenance
-metadata not yet specified.
+`ARB1` bundles include a SHA-256 content hash for integrity and optional Ed25519
+cryptographic signatures (`arbiter bundle --sign` / `arbiter bundle --verify`).
+Richer provenance attestations remain provisional.
 
 ### Formatter Output
 

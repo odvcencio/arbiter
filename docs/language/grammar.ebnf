@@ -1,7 +1,7 @@
 # Arbiter Grammar (EBNF)
 
 This document is the standalone language reference for Arbiter's source format.
-The executable parser lives in [`grammar.go`](../../grammar.go); this file is the
+The executable parser lives in [`grammar.go`](../../grammar/dsl/grammar.go); this file is the
 tooling-facing specification for editors, linters, and third-party compilers.
 
 The notation is conventional EBNF:
@@ -19,6 +19,7 @@ source_file        = { top_level_declaration } ;
 
 top_level_declaration
                    = const_declaration
+                   | template_declaration
                    | tag_declaration
                    | segment_declaration
                    | strategy_declaration
@@ -42,12 +43,26 @@ import_declaration = "import" string_literal [ "as" identifier ] ;
 tag_declaration    = ( "tag" | "tags" ) string_literal ;
 tag_clause         = ( "tag" | "tags" ) string_literal ;
 
-input_declaration  = "input" "{" { input_field } "}" ;
-input_field        = identifier [ "?" ] ":" ( field_type | "{" { input_field } "}" ) ;
+input_declaration  = "input" "{" { input_field } "}"
+                   | "input" "from" "proto" string_literal "message" string_literal
+                   | "input" "from" "go" string_literal "type" string_literal ;
+input_field        = identifier [ "?" ] ":" ( input_field_type | "{" { input_field } "}" ) ;
+input_field_type   = parameterized_number_type
+                   | parameterized_decimal_type
+                   | "list" "<" input_field_type ">"
+                   | "number"
+                   | "decimal"
+                   | "string"
+                   | "bool"
+                   | "boolean"
+                   | "timestamp" ;
 
 qualified_name     = identifier [ "." identifier ] ;
 
 const_declaration  = "const" identifier "=" expression ;
+
+template_declaration
+                   = "template" identifier "(" [ identifier { "," identifier } [ "," ] ] ")" "=" expression ;
 
 segment_declaration
                    = "segment" identifier "{" expression "}" ;
@@ -109,7 +124,12 @@ table_header_row   = table_column_header { "|" table_column_header } ;
 table_column_header
                    = identifier ":" schema_type_name ;
 
-table_data_row     = literal { "|" literal } ;
+table_data_row     = table_literal { "|" table_literal } ;
+
+table_literal      = number_literal
+                   | string_literal
+                   | bool_literal
+                   | decimal_literal ;
 ```
 
 ## Strategies
@@ -127,6 +147,7 @@ strategy_candidate = strategy_when_candidate
 
 strategy_when_candidate
                    = [ kill_switch_clause ]
+                     { active_from_clause | active_until_clause }
                      [ rollout_clause ]
                      when_clause
                      "then" action_block ;
@@ -142,12 +163,16 @@ rule_declaration   = "rule" identifier { priority_clause | tag_clause } rule_blo
 
 rule_block         = "{"
                        [ kill_switch_clause ]
-                       { requires_clause | excludes_clause }
+                       { requires_clause | excludes_clause | active_from_clause | active_until_clause }
                        [ rollout_clause ]
                        when_clause
                        then_clause
                        [ otherwise_clause ]
                      "}" ;
+
+active_from_clause = "active_from" timestamp_literal ;
+active_until_clause
+                   = "active_until" timestamp_literal ;
 
 priority_clause    = "priority" integer_literal ;
 
@@ -156,7 +181,8 @@ toggle_state       = "on" | "off" ;
 requires_clause    = "requires" qualified_name ;
 excludes_clause    = "excludes" qualified_name ;
 
-when_clause        = "when" [ "segment" qualified_name ] "{" { let_binding } expression "}" ;
+when_clause        = "when" "segment" qualified_name
+                   | "when" [ "segment" qualified_name ] "{" { let_binding } expression "}" ;
 
 then_clause        = "then" action_block ;
 otherwise_clause   = "otherwise" action_block ;
@@ -186,6 +212,7 @@ variant_declaration = "variant" string_literal "{" { param_assignment } "}" ;
 defaults_block     = "defaults" "{" { param_assignment } "}" ;
 
 flag_rule          = [ "else" ]
+                     { active_from_clause | active_until_clause }
                      [ rollout_clause ]
                      "when" flag_condition
                      ( "then" primary_expr | flag_split_block ) ;
@@ -349,10 +376,17 @@ between_expr       = value_expression "between"
                      ( "[" | "(" ) value_expression "," value_expression ( "]" | ")" ) ;
 
 value_expression   = math_expr
+                   | product_expr
                    | aggregate_expression
                    | primary_expr ;
 
-math_expr          = value_expression ( "+" | "-" | "*" | "/" | "%" ) value_expression ;
+math_expr          = ( math_expr | product_expr | aggregate_expression | primary_expr )
+                     ( "+" | "-" )
+                     ( product_expr | aggregate_expression | primary_expr ) ;
+
+product_expr       = ( product_expr | aggregate_expression | primary_expr )
+                     ( "*" | "/" | "%" )
+                     ( aggregate_expression | primary_expr ) ;
 
 let_binding        = "let" identifier "=" ( lookup_expr | expression ) ;
 
@@ -428,7 +462,7 @@ decimal_literal    = number_literal currency_unit ;
 quantity_literal   = number_literal physical_unit ;
 timestamp_literal  = RFC3339 timestamp (e.g. "2025-01-15T00:00:00Z") ;
 temporal_duration_literal
-                   = number_literal ( "ms" | "s" | "m" | "hr" | "d" ) ;
+                   = number_literal ( "ms" | "s" | "m" | "hr" | "h" | "d" ) ;
 duration_literal   = { digit { digit } ( "ns" | "us" | "µs" | "ms" | "s" | "m" | "h" ) } ;
 string_literal     = '"' { character } '"' ;
 resource_literal   = non-whitespace, non-brace sequence ;
@@ -449,7 +483,7 @@ physical_unit      = "C" | "F" | "K"
                    | "J" | "kJ" | "cal" | "kcal" | "kWh"
                    | "Hz" | "kHz" | "MHz" | "GHz"
                    | "B" | "KB" | "MB" | "GB" | "TB"
-                   | "pct" | "ppm" | "ppb" | "%" ;
+                   | "pct" | "ppm" | "ppb" ;
 ```
 
 Notes:

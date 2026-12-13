@@ -393,3 +393,32 @@ func trimRight(s string) string {
 func contains(s, sub string) bool {
 	return indexOf(s, sub) >= 0
 }
+
+func TestFormatModernDeclarationsAndQuotedTablePipes(t *testing.T) {
+	input := `template   HighRisk( score ,cap )=score>=cap
+input  from   proto  "order.proto"  message  "Order"
+table tiers {
+tier: string|label: string // header note
+"a|b"| "alpha" // cell with pipe
+"c"|   "beta"
+}
+rule Guard {
+active_from 2026-01-01T00:00:00Z
+active_until 2026-12-31T00:00:00Z
+when   segment   flagged
+then Block { reason: "ok" }
+}`
+	got := string(Format([]byte(input)))
+	if !contains(got, "template HighRisk(score, cap) = score >= cap") {
+		t.Fatalf("expected normalized template header, got:\n%s", got)
+	}
+	if !contains(got, `input from proto "order.proto" message "Order"`) {
+		t.Fatalf("expected normalized input from proto, got:\n%s", got)
+	}
+	if !contains(got, "when segment flagged") {
+		t.Fatalf("expected normalized segment-only when, got:\n%s", got)
+	}
+	if !contains(got, `"a|b"`) || !contains(got, "// cell with pipe") {
+		t.Fatalf("expected preserved quoted pipe cell and comment, got:\n%s", got)
+	}
+}

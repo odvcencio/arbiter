@@ -2,9 +2,12 @@
 //
 // Commands:
 //
-//	arbiter check <file.arb>                  — validate without emitting
-//	arbiter compile <file.arb>                — compile to bytecode, print stats
-//	arbiter eval <file.arb> --data '{...}' [--json] — compile and eval against JSON
+//	arbiter init [dir]                        — scaffold an arbiter project
+//	arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct] — validate without emitting
+//	arbiter compile <file.arb> [--rules-artifact output.arbrules] — compile to bytecode, print stats
+//	arbiter eval <file.arb> --data '{...}' [--json] [--explain] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct] — compile and eval against JSON
+//	arbiter repl [--data '{...}']             — interactive evaluation REPL
+//	arbiter explore [dir]                     — interactively explore project rules and schemas
 //	arbiter strategy <file.arb> [--name Name] --data '{...}' — evaluate one strategy
 //	arbiter diff <base> <candidate> [--data '{...}' | --data-file contexts.json | --audit decisions.jsonl] [--key path] [--json] [--fail-on-change] — compare governed outcomes
 //	arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json] [--require-exact] — replay audited rule decisions
@@ -20,6 +23,7 @@
 //	arbiter control-status <target> [--json] [--fail-on-issues] — inspect one hosted control plane's status surface over gRPC
 //	arbiter status-issues [target] [--surface runtime|agent|control] [--json] — inspect the canonical status-issue vocabulary locally or from a live surface
 //	arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json] — start gRPC API
+//	arbiter completion <bash|zsh|fish>        — generate shell completion script
 package main
 
 import (
@@ -118,13 +122,81 @@ func main() {
 	}
 }
 
+var commandUsages = map[string]string{
+	"init":                 "Usage: arbiter init [dir]",
+	"check":                "Usage: arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct]",
+	"compile":              "Usage: arbiter compile <file.arb> [--rules-artifact output.arbrules]",
+	"eval":                 "Usage: arbiter eval <file.arb> --data '{...}' [--json] [--explain] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct]",
+	"repl":                 "Usage: arbiter repl [--data '{...}']",
+	"fmt":                  "Usage: arbiter fmt <file.arb> [--check]",
+	"bundle":               "Usage: arbiter bundle <file.arb> [-o output.arbb] [--game] [--keep-names] [--risk-policy policy.arb] [--force] [--sign key.pem] | arbiter bundle --verify <file.arbb> --pub <public-key.pem>",
+	"strategy":             "Usage: arbiter strategy <file.arb> [--name Name] --data '{...}'",
+	"diff":                 "Usage: arbiter diff <base> <candidate> [--data '{...}' | --data-file contexts.json | --audit decisions.jsonl] [--key path] [--json] [--fail-on-change]",
+	"replay":               "Usage: arbiter replay <rules.arb> --audit decisions.jsonl [--request-id id] [--limit N] [--json] [--require-exact]",
+	"expert":               "Usage: arbiter expert <file.arb> --envelope '{...}' [--facts '[...]']",
+	"test":                 "Usage: arbiter test [file.test.arb] [--coverage] [--threshold N] [--verbose]",
+	"explore":              "Usage: arbiter explore [dir]",
+	"import":               "Usage: arbiter import <file.json> [-o output.arb]",
+	"runtime-capabilities": "Usage: arbiter runtime-capabilities <target> [--json]",
+	"runtime-status":       "Usage: arbiter runtime-status <target> [--json] [--fail-on-issues]",
+	"agent-status":         "Usage: arbiter agent-status <target> [--json] [--fail-on-issues]",
+	"control-status":       "Usage: arbiter control-status <target> [--json] [--fail-on-issues]",
+	"status-issues":        "Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json]",
+	"serve":                "Usage: arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json]",
+	"completion":           "Usage: arbiter completion <bash|zsh|fish>",
+}
+
+func formatRootHelp() string {
+	return fmt.Sprintf(`Arbiter %s — a compact language for governed outcomes
+
+Usage:
+  arbiter <command> [flags] [args]
+
+Authoring & Validation:
+  init, check, fmt, test, explore, import, completion
+
+Compile & Evaluate:
+  compile, bundle, eval, repl, strategy, expert, diff, replay
+
+Runtime & Operations:
+  serve, runtime-capabilities, runtime-status, agent-status, control-status, status-issues
+
+Flags:
+  -h, --help       Show help (use "arbiter <command> --help" for command details)
+  -v, --version    Print the Arbiter version
+`, buildinfo.Version)
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
 		return usageError(rootUsage)
 	}
+	switch args[0] {
+	case "--help", "-h", "help":
+		if len(args) > 1 {
+			if usage, ok := commandUsages[args[1]]; ok {
+				fmt.Fprintln(os.Stdout, usage)
+				return nil
+			}
+			return usageError(fmt.Sprintf("Unknown command: %s\nCommands: %s", args[1], commandList))
+		}
+		fmt.Fprint(os.Stdout, formatRootHelp())
+		return nil
+	case "--version", "-v", "version":
+		fmt.Fprintf(os.Stdout, "arbiter %s\n", buildinfo.Version)
+		return nil
+	}
 	handler, ok := commandHandlers[args[0]]
 	if !ok {
 		return usageError(fmt.Sprintf("Unknown command: %s\nCommands: %s", args[0], commandList))
+	}
+	for _, a := range args[1:] {
+		if a == "--help" || a == "-h" {
+			if usage, has := commandUsages[args[0]]; has {
+				fmt.Fprintln(os.Stdout, usage)
+				return nil
+			}
+		}
 	}
 	return handler(args[1:])
 }
@@ -135,7 +207,7 @@ func runCheck(args []string) error {
 		return err
 	}
 	if len(paths) == 0 {
-		return usageError("Usage: arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto set.binpb --message pkg.Message]")
+		return usageError("Usage: arbiter check <file.arb> [--strict] [--numeric-profile integer] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct]")
 	}
 	profile := options.value("--numeric-profile")
 	if profile != "" && profile != "integer" {
@@ -165,7 +237,7 @@ func runEval(args []string) error {
 		return err
 	}
 	if len(paths) == 0 {
-		return usageError("Usage: arbiter eval <file.arb> --data '{...}' [--json] [--explain] [--proto set.binpb --message pkg.Message]")
+		return usageError("Usage: arbiter eval <file.arb> --data '{...}' [--json] [--explain] [--proto <set.binpb|.proto> --message pkg.Message | --go <file.go> --type Struct]")
 	}
 	data := options.value("--data")
 	if data == "" {
@@ -520,7 +592,11 @@ func findJoined(err error) (interface{ Unwrap() []error }, bool) {
 func diagnosticString(err error) (string, bool) {
 	var diag *arbiter.DiagnosticError
 	if errors.As(err, &diag) {
-		return diag.Error(), true
+		base := diag.Error()
+		if snippet := formatDiagnosticSnippet(diag.File, diag.Line, diag.Column); snippet != "" {
+			return base + "\n" + snippet, true
+		}
+		return base, true
 	}
 	for cur := err; cur != nil; cur = errors.Unwrap(cur) {
 		if looksLikeDiagnostic(cur.Error()) {
@@ -528,6 +604,40 @@ func diagnosticString(err error) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func formatDiagnosticSnippet(file string, line, column int) string {
+	if file == "" || line <= 0 {
+		return ""
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(string(data), "\n")
+	if line > len(lines) {
+		return ""
+	}
+	srcLine := strings.TrimRight(lines[line-1], "\r")
+	lineNum := strconv.Itoa(line)
+	gutter := strings.Repeat(" ", len(lineNum))
+	out := fmt.Sprintf(" %s | %s", lineNum, srcLine)
+	if column > 0 {
+		colIdx := column - 1
+		if colIdx > len(srcLine) {
+			colIdx = len(srcLine)
+		}
+		var pad strings.Builder
+		for i := 0; i < colIdx; i++ {
+			if srcLine[i] == '\t' {
+				pad.WriteByte('\t')
+			} else {
+				pad.WriteByte(' ')
+			}
+		}
+		out += fmt.Sprintf("\n %s | %s^", gutter, pad.String())
+	}
+	return out
 }
 
 func looksLikeDiagnostic(message string) bool {

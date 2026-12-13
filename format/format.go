@@ -265,12 +265,21 @@ func normalizeLineSpacing(line string) string {
 	// Normalize operator spacing in the code portion.
 	code = normalizeOperators(code)
 
+	// Collapse runs of inline whitespace and normalize comma/paren spacing
+	// (e.g. template parameter lists, lookup clauses, segment-only when).
+	code = normalizePunctuationSpacing(code)
+
 	// Normalize colon spacing in param assignments: "key: value".
 	code = normalizeColonSpacing(code)
 
+	// Canonical spacing for template headers, input-from bindings, and
+	// active-window clauses whose operators colons alone do not cover.
+	code = normalizeModernDeclSpacing(code)
+
+	code = strings.TrimRight(code, " \t")
 	result := indent + code
 	if comment != "" {
-		result += comment
+		result += " " + comment
 	}
 	return result
 }
@@ -396,9 +405,211 @@ func normalizeOperators(code string) string {
 			continue
 		}
 
+		// Single '=' assignments (template bodies, let bindings): space both
+		// sides, but leave '=>' arrows and compound operators alone.
+		if c == '=' {
+			if i+1 < len(code) && code[i+1] == '>' {
+				out.WriteByte(c)
+				continue
+			}
+			prev := prevNonSpace(&out)
+			if prev == '>' || prev == '<' || prev == '!' || prev == '=' {
+				out.WriteByte(c)
+				continue
+			}
+			ensureSpaceBefore(&out)
+			out.WriteByte(c)
+			if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != '\t' && code[i+1] != '>' {
+				out.WriteByte(' ')
+			}
+			continue
+		}
+
+		// Braces: a space before '{' after an identifier or closing
+		// delimiter, and spaces just inside a non-empty block on one line.
+		if c == '{' {
+			prev := prevNonSpace(&out)
+			if isIdentByte(prev) || prev == ')' || prev == ']' || prev == '"' || prev == '\'' {
+				ensureSpaceBefore(&out)
+			}
+			out.WriteByte(c)
+			if i+1 < len(code) && code[i+1] != ' ' && code[i+1] != '\t' && code[i+1] != '}' {
+				out.WriteByte(' ')
+			}
+			continue
+		}
+		if c == '}' {
+			prev := prevNonSpace(&out)
+			if prev != 0 && prev != '{' {
+				ensureSpaceBefore(&out)
+			}
+			out.WriteByte(c)
+			continue
+		}
+
 		out.WriteByte(c)
 	}
 
+	return out.String()
+}
+
+// normalizePunctuationSpacing collapses runs of inline whitespace to a
+// single space and normalizes comma and parenthesis spacing outside
+// string literals. It turns `when   segment    flagged`, template
+// parameter lists like `( score ,cap )`, and lookup clauses with ragged
+// spacing into their canonical single-spaced forms. String contents
+// (including runs of spaces inside quotes) are left untouched.
+func normalizePunctuationSpacing(code string) string {
+	var out strings.Builder
+	out.Grow(len(code) + 8)
+
+	inString := false
+	var strChar byte
+
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+
+		if !inString && (c == '"' || c == '\'') {
+			inString = true
+			strChar = c
+			out.WriteByte(c)
+			continue
+		}
+		if inString {
+			out.WriteByte(c)
+			if c == strChar {
+				escaped := false
+				j := i - 1
+				for j >= 0 && code[j] == '\\' {
+					escaped = !escaped
+					j--
+				}
+				if !escaped {
+					inString = false
+				}
+			}
+			continue
+		}
+
+		switch {
+		case c == ' ' || c == '\t':
+			j := i
+			for j < len(code) && (code[j] == ' ' || code[j] == '\t') {
+				j++
+			}
+			if j >= len(code) {
+				i = j - 1
+				continue
+			}
+			if out.Len() == 0 {
+				i = j - 1
+				continue
+			}
+			last := builderLastByte(&out)
+			if last == '(' || code[j] == ',' || code[j] == ')' {
+				i = j - 1
+				continue
+			}
+			out.WriteByte(' ')
+			i = j - 1
+			continue
+		case c == ',':
+			trimBuilderTrailingSpace(&out)
+			out.WriteByte(',')
+			j := i + 1
+			for j < len(code) && (code[j] == ' ' || code[j] == '\t') {
+				j++
+			}
+			if j < len(code) && code[j] != ')' {
+				out.WriteByte(' ')
+			}
+			i = j - 1
+			continue
+		case c == '(':
+			out.WriteByte(c)
+			continue
+		case c == ')':
+			trimBuilderTrailingSpace(&out)
+			out.WriteByte(c)
+			continue
+		}
+
+		out.WriteByte(c)
+	}
+	return out.String()
+}
+
+func builderLastByte(b *strings.Builder) byte {
+	s := b.String()
+	if len(s) == 0 {
+		return 0
+	}
+	return s[len(s)-1]
+}
+
+func trimBuilderTrailingSpace(b *strings.Builder) {
+	s := strings.TrimRight(b.String(), " \t")
+	b.Reset()
+	b.WriteString(s)
+}
+
+var templateParenRe = regexp.MustCompile(`^(template\s+[A-Za-z_][A-Za-z0-9_]*)\s+\(`)
+var activeWindowSpaceRe = regexp.MustCompile(`^(active_from|active_until)([0-9])`)
+var inputFromRe = regexp.MustCompile(`^input\s+from\s+(proto|go)(\s|"|$)`)
+
+// normalizeModernDeclSpacing applies the canonical spacing rules that are
+// specific to v1.16+ declaration heads: no space between a template name
+// and its parameter list, a space between an active-window keyword and
+// its timestamp, and single spaces around the quoted path/message/type
+// tokens of `input from proto|go` bindings.
+func normalizeModernDeclSpacing(code string) string {
+	code = templateParenRe.ReplaceAllString(code, "${1}(")
+	code = activeWindowSpaceRe.ReplaceAllString(code, "${1} ${2}")
+	if inputFromRe.MatchString(code) {
+		code = ensureSpaceAroundInputQuotes(code)
+	}
+	return code
+}
+
+// ensureSpaceAroundInputQuotes inserts a space between a keyword and a
+// following quoted token, and between a closing quote and a following
+// keyword, on `input from proto|go` lines (e.g. `proto"order.proto"message"acme.Order"`).
+func ensureSpaceAroundInputQuotes(code string) string {
+	var out strings.Builder
+	out.Grow(len(code) + 4)
+	inString := false
+	var strChar byte
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if !inString && (c == '"' || c == '\'') {
+			if prev := prevNonSpace(&out); isIdentByte(prev) {
+				ensureSpaceBefore(&out)
+			}
+			inString = true
+			strChar = c
+			out.WriteByte(c)
+			continue
+		}
+		if inString {
+			out.WriteByte(c)
+			if c == strChar {
+				escaped := false
+				j := i - 1
+				for j >= 0 && code[j] == '\\' {
+					escaped = !escaped
+					j--
+				}
+				if !escaped {
+					inString = false
+				}
+			}
+			continue
+		}
+		if isIdentByte(c) && builderLastByte(&out) == '"' {
+			out.WriteByte(' ')
+		}
+		out.WriteByte(c)
+	}
 	return out.String()
 }
 
@@ -470,19 +681,94 @@ func isTypeAnnotationClose(code string, pos int) bool {
 
 // normalizeColonSpacing ensures "key: value" has exactly one space after
 // the colon in param assignments. Handles "key:value" -> "key: value" but
-// avoids touching URIs like "chain://".
+// avoids touching URIs like "chain://" and timestamp colons (e.g. in
+// active_from/active_until values). Inline object entries and table
+// header columns (after '{', ',', or '|') get the same treatment, so
+// lookup else blocks like `{verdict:"review",score:0}` canonicalize too.
 func normalizeColonSpacing(code string) string {
-	if !colonAssignRe.MatchString(code) {
-		return code
+	if colonAssignRe.MatchString(code) {
+		code = colonAssignRe.ReplaceAllString(code, "${1}: ${2}")
 	}
-	return colonAssignRe.ReplaceAllString(code, "${1}: ${2}")
+	return normalizeInlineColonSpacing(code)
+}
+
+// normalizeInlineColonSpacing adds a space after a colon when the token
+// before it starts an object entry or table column (i.e. it follows the
+// start of the line, '{', ',', or '|', allowing spaces in between).
+// Colons inside strings, timestamps, and URIs are left alone because the
+// preceding token boundary is not one of those entry boundaries.
+func normalizeInlineColonSpacing(code string) string {
+	var out strings.Builder
+	out.Grow(len(code) + 4)
+	inString := false
+	var strChar byte
+	for i := 0; i < len(code); i++ {
+		c := code[i]
+		if !inString && (c == '"' || c == '\'') {
+			inString = true
+			strChar = c
+			out.WriteByte(c)
+			continue
+		}
+		if inString {
+			out.WriteByte(c)
+			if c == strChar {
+				escaped := false
+				j := i - 1
+				for j >= 0 && code[j] == '\\' {
+					escaped = !escaped
+					j--
+				}
+				if !escaped {
+					inString = false
+				}
+			}
+			continue
+		}
+		if c == ':' && i+1 < len(code) && code[i+1] != ' ' && code[i+1] != '\t' && code[i+1] != '/' && colonEntryBoundary(out.String()) {
+			out.WriteByte(':')
+			out.WriteByte(' ')
+			continue
+		}
+		out.WriteByte(c)
+	}
+	return out.String()
+}
+
+// colonEntryBoundary reports whether the identifier at the end of s is
+// preceded (ignoring spaces) by the start of the string or by '{', ',',
+// or '|' — the boundaries that start an object entry or table column.
+func colonEntryBoundary(s string) bool {
+	i := len(s) - 1
+	for i >= 0 && (s[i] == ' ' || s[i] == '\t') {
+		i--
+	}
+	// Scan back over the identifier token before the colon.
+	end := i
+	for i >= 0 && isIdentByte(s[i]) {
+		i--
+	}
+	if i == end {
+		return false // No identifier token before the colon.
+	}
+	for i >= 0 && (s[i] == ' ' || s[i] == '\t') {
+		i--
+	}
+	if i < 0 {
+		return true
+	}
+	switch s[i] {
+	case '{', ',', '|':
+		return true
+	}
+	return false
 }
 
 // topLevelDeclPrefixes are the keywords that start top-level declarations.
 var topLevelDeclPrefixes = []string{
 	"rule ", "expert ", "segment ", "flag ", "const ", "feature ",
 	"fact ", "outcome ", "strategy ", "worker ", "arbiter ", "include ",
-	"table ",
+	"table ", "template ", "input ",
 }
 
 // isTopLevelDecl returns true if the line (after stripping indent) begins
@@ -619,22 +905,15 @@ func alignTableColumns(lines []string) []string {
 		// with "table " and contains an opening brace.
 		stripped := strings.TrimLeft(out[i], " \t")
 		if strings.HasPrefix(stripped, "table ") && strings.Contains(stripped, "{") {
-			// Find the matching closing brace. Track depth starting at 1 because
-			// the opening brace is on the current line.
+			// Find the matching closing brace, ignoring braces inside
+			// string literals and comments.
 			start := i
-			depth := 1
+			opens, closes := delimiterCount(stripped)
+			depth := opens - closes
 			j := i + 1
-			for j < len(out) && depth > 0 {
-				for _, ch := range out[j] {
-					if ch == '{' {
-						depth++
-					} else if ch == '}' {
-						depth--
-						if depth == 0 {
-							break
-						}
-					}
-				}
+			for depth > 0 && j < len(out) {
+				o, c := delimiterCount(out[j])
+				depth += o - c
 				if depth > 0 {
 					j++
 				}
@@ -643,9 +922,13 @@ func alignTableColumns(lines []string) []string {
 			end := j // exclusive body range: [start+1, end)
 
 			// Collect indices of pipe-containing lines within the body.
+			// A pipe only counts as a column separator when it appears in
+			// the code portion, not inside a string literal or a comment.
 			var pipeLines []int
 			for k := start + 1; k < end; k++ {
-				if strings.Contains(out[k], "|") {
+				content := strings.TrimLeft(out[k], " \t")
+				codePart, _ := splitComment(content)
+				if _, ok := splitUnquotedPipes(strings.TrimRight(codePart, " \t")); ok {
 					pipeLines = append(pipeLines, k)
 				}
 			}
@@ -653,13 +936,16 @@ func alignTableColumns(lines []string) []string {
 			if len(pipeLines) >= 1 {
 				// Split each pipe line into segments and compute max width per column.
 				segments := make([][]string, len(pipeLines))
+				comments := make([]string, len(pipeLines))
 				maxCols := 0
 				for pi, lineIdx := range pipeLines {
 					// Trim the indentation prefix; we will restore it later.
 					lineStr := out[lineIdx]
 					indent := lineStr[:len(lineStr)-len(strings.TrimLeft(lineStr, " \t"))]
 					content := strings.TrimLeft(lineStr, " \t")
-					parts := strings.Split(content, "|")
+					codePart, comment := splitComment(content)
+					comments[pi] = comment
+					parts, _ := splitUnquotedPipes(strings.TrimRight(codePart, " \t"))
 					trimmed := make([]string, len(parts))
 					for ci, p := range parts {
 						trimmed[ci] = strings.TrimSpace(p)
@@ -678,8 +964,8 @@ func alignTableColumns(lines []string) []string {
 					for ci := 0; ci < maxCols; ci++ {
 						colIdx := ci + 1
 						if colIdx < len(segs) {
-							if len(segs[colIdx]) > colWidths[ci] {
-								colWidths[ci] = len(segs[colIdx])
+							if w := runeLen(segs[colIdx]); w > colWidths[ci] {
+								colWidths[ci] = w
 							}
 						}
 					}
@@ -699,13 +985,17 @@ func alignTableColumns(lines []string) []string {
 						// Pad all columns except the last.
 						if ci < len(cols)-1 {
 							sb.WriteString(col)
-							if colWidths[ci] > len(col) {
-								sb.WriteString(strings.Repeat(" ", colWidths[ci]-len(col)))
+							if pad := colWidths[ci] - runeLen(col); pad > 0 {
+								sb.WriteString(strings.Repeat(" ", pad))
 							}
 						} else {
 							// Last column: no trailing padding (trim will handle it).
 							sb.WriteString(col)
 						}
+					}
+					if comments[pi] != "" {
+						sb.WriteString("  ")
+						sb.WriteString(comments[pi])
 					}
 					out[lineIdx] = sb.String()
 				}
@@ -717,4 +1007,48 @@ func alignTableColumns(lines []string) []string {
 		i++
 	}
 	return out
+}
+
+// splitUnquotedPipes splits s on '|' characters that appear outside
+// string literals. The second result reports whether any unquoted pipe
+// was found, so pipes inside cells like "a|b" do not count as separators.
+func splitUnquotedPipes(s string) ([]string, bool) {
+	var parts []string
+	start := 0
+	found := false
+	inString := false
+	var strChar byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inString && (c == '"' || c == '\'') {
+			inString = true
+			strChar = c
+			continue
+		}
+		if inString {
+			if c == strChar {
+				escaped := false
+				j := i - 1
+				for j >= 0 && s[j] == '\\' {
+					escaped = !escaped
+					j--
+				}
+				if !escaped {
+					inString = false
+				}
+			}
+			continue
+		}
+		if c == '|' {
+			found = true
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	parts = append(parts, s[start:])
+	return parts, found
+}
+
+func runeLen(s string) int {
+	return len([]rune(s))
 }

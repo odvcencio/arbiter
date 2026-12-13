@@ -240,3 +240,49 @@ rule Main {
 		t.Fatalf("expected missing-field quick fix, got %+v", actions)
 	}
 }
+
+func TestLSPHoverDefinitionAndCompletionsForTemplatesAndTables(t *testing.T) {
+	content := `template IsVIP(tier) = tier == "vip"
+
+table limits {
+    tier: string | cap: number
+    "vip"        | 5000
+}
+
+rule Check {
+    when {
+        let row = lookup limits where tier == user.tier
+        IsVIP(user.tier) and row.cap > 0
+    }
+    then Allow {}
+}
+`
+	tplHover := computeHover([]byte(content), "IsVIP")
+	if !strings.Contains(tplHover, "template") || !strings.Contains(tplHover, "IsVIP(tier)") {
+		t.Fatalf("expected template hover, got %q", tplHover)
+	}
+	tblHover := computeHover([]byte(content), "limits")
+	if !strings.Contains(tblHover, "table") || !strings.Contains(tblHover, "tier: string") || !strings.Contains(tblHover, "1 row") {
+		t.Fatalf("expected table hover with columns and row count, got %q", tblHover)
+	}
+	span := findTextDefinitionSpan(content, "IsVIP")
+	if span == nil || span.StartRow != 0 {
+		t.Fatalf("expected template definition span on line 0, got %+v", span)
+	}
+
+	// Verify keyword/template completions include active_from/active_until and template names.
+	line, char := positionForSubstring(t, content, "when {")
+	items := computeCompletions(content, line, char)
+	labels := make(map[string]bool, len(items))
+	for _, it := range items {
+		if label, ok := it["label"].(string); ok {
+			labels[label] = true
+		}
+	}
+	if !labels["IsVIP"] {
+		t.Fatalf("expected template completion IsVIP, got labels %v", labels)
+	}
+	if !labels["active_from"] || !labels["active_until"] {
+		t.Fatalf("expected active_from/active_until completions, got labels %v", labels)
+	}
+}

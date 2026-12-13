@@ -55,44 +55,47 @@ rule FreeShipping {
     <label>result</label>
     <pre id="out">—</pre>
 
-    <script src="wasm_exec.js"></script>
-    <script src="loader.js"></script>
-    <script>
+    <script type="module">
+      import { ArbiterRuntime } from "./arbiter.mjs";
+
       const $ = (id) => document.getElementById(id);
       const out = $("out"), run = $("run");
+      let rt = null;
 
       function show(text, cls) {
         out.textContent = text;
         out.className = cls || "";
       }
 
-      arbiter
-        .init("arbiter.wasm")
-        .then(() => {
+      ArbiterRuntime.create("arbiter.wasm")
+        .then((runtime) => {
+          rt = runtime;
           run.disabled = false;
           run.textContent = "Evaluate";
         })
         .catch((e) => show("failed to load WASM: " + e, "err"));
 
       run.addEventListener("click", () => {
-        const compiled = arbiter.compile($("src").value);
-        if (compiled && compiled.error) {
-          show("compile error: " + compiled.error, "err");
+        if (!rt) return;
+        try {
+          rt.compile($("src").value);
+        } catch (e) {
+          show("compile error: " + (e && e.message ? e.message : e), "err");
           return;
         }
-        const result = arbiter.evalGoverned($("ctx").value);
-        if (result && result.error) {
-          show("eval error: " + result.error, "err");
-          return;
+        try {
+          const result = rt.evalGoverned($("ctx").value);
+          if (!Array.isArray(result) || result.length === 0) {
+            show("no rules matched", "");
+            return;
+          }
+          const lines = result.map(
+            (m) => `[matched] ${m.name} -> ${m.action} ${JSON.stringify(m.params || {})}`,
+          );
+          show(lines.join("\n"), "ok");
+        } catch (e) {
+          show("eval error: " + (e && e.message ? e.message : e), "err");
         }
-        if (!Array.isArray(result) || result.length === 0) {
-          show("no rules matched", "");
-          return;
-        }
-        const lines = result.map(
-          (m) => `[matched] ${m.name} -> ${m.action} ${JSON.stringify(m.params || {})}`,
-        );
-        show(lines.join("\n"), "ok");
       });
     </script>
   </body>

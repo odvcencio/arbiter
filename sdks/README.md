@@ -24,25 +24,16 @@ All three target the same control-plane surface:
 - agent sync-status introspection through `AgentService.GetAgentStatus`
 - hosted control-plane status introspection through `ControlService.GetControlStatus`
 
-They also ship the capability-service contract so Node, Python, and Rust hosts
+They also ship the capability-service contract so TypeScript/Node, Python, and Rust hosts
 can implement remote source loaders, sink handlers, and worker runtimes for the
 continuous-arbiter runner.
 
-Each SDK now includes a helper layer for serving that contract, not just the raw
+Each SDK now includes a helper layer for the control-plane and runtime surface, not just raw
 generated types:
 
-- Node exports `CapabilityServer`
-- Node exports `RuntimeClient`
-- Node exports `AgentClient`
-- Node exports `ControlClient`
-- Python exports `CapabilityServer`
-- Python exports `RuntimeClient`
-- Python exports `AgentClient`
-- Python exports `ControlClient`
-- Rust exports `CapabilityPlugin` plus `SourceHandler` / `SinkHandler` / `WorkerHandler`
-- Rust exports `RuntimeClient`
-- Rust exports `AgentClient`
-- Rust exports `ControlClient`
+- TypeScript (`sdks/ts/`) exports `createRuntime`, `ArbiterRuntime`, and capability callbacks (`registerSource` / `registerSink` / `registerWorker`) over in-process WASM
+- Python exports `CapabilityServer`, `RuntimeClient`, `AgentClient`, `ControlClient`
+- Rust exports `CapabilityPlugin` (`SourceHandler` / `SinkHandler` / `WorkerHandler`), `RuntimeClient`, `AgentClient`, `ControlClient`
 
 Java is still pending. There is no JDK/Maven toolchain in this environment, so
 it was not added as an unverified skeleton.

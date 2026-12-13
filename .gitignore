@@ -36,3 +36,5 @@ dist/
 editors/playground/arbiter.wasm
 editors/playground/wasm_exec.ts
 editors/playground/arbiter.ts
+editors/playground/wasm_exec.mjs
+editors/playground/arbiter.mjs
