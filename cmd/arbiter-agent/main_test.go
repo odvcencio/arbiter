@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"os"
 	"reflect"
 	"testing"
 	"time"
+
+	arbiterv1 "m31labs.dev/arbiter/api/arbiter/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestBundleNamesFlagSupportsRepeatedCommaSeparatedValues(t *testing.T) {
@@ -85,5 +91,34 @@ func TestAgentControlTransportCapturesSecurityPosture(t *testing.T) {
 	}
 	if !transport.AuthEnabled || !transport.TLSEnabled || !transport.MutualTLSEnabled {
 		t.Fatalf("unexpected control transport security posture: %+v", transport)
+	}
+}
+
+func TestAgentReadOnlyUnaryInterceptor(t *testing.T) {
+	interceptor := agentReadOnlyUnaryInterceptor()
+	for _, method := range []string{
+		arbiterv1.ArbiterService_PublishBundle_FullMethodName,
+		arbiterv1.ArbiterService_SetRuleOverride_FullMethodName,
+	} {
+		called := false
+		_, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
+			called = true
+			return "ok", nil
+		})
+		if called {
+			t.Fatalf("handler should not run for %s", method)
+		}
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("%s status = %v, want PermissionDenied", method, status.Code(err))
+		}
+	}
+
+	called := false
+	resp, err := interceptor(context.Background(), nil, &grpc.UnaryServerInfo{FullMethod: arbiterv1.ArbiterService_EvaluateRules_FullMethodName}, func(context.Context, any) (any, error) {
+		called = true
+		return "evaluated", nil
+	})
+	if err != nil || !called || resp != "evaluated" {
+		t.Fatalf("EvaluateRules pass-through failed: called=%t resp=%v err=%v", called, resp, err)
 	}
 }

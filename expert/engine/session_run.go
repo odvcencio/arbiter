@@ -28,13 +28,14 @@ func (s *Session) Run(ctx context.Context) (Result, error) {
 	// Each Run is one request with its own instruction budget. Without this the
 	// budget accumulates across Run calls on a long-lived session.
 	s.evaluator.ResetBudget()
+	runMutationsStart := s.mutations
 	forceFullEval := s.prepareRun()
 	if s.shouldReuseQuiescentSnapshot(forceFullEval) {
 		return s.snapshot(), nil
 	}
 
 	for round := 1; round <= s.opts.MaxRounds; round++ {
-		stopped, cancelled, err := s.runLoopRound(ctx, round, forceFullEval)
+		stopped, cancelled, err := s.runLoopRound(ctx, round, runMutationsStart, forceFullEval)
 		if err != nil {
 			if cancelled {
 				return s.snapshot(), err
@@ -77,7 +78,7 @@ func (s *Session) shouldReuseQuiescentSnapshot(forceFullEval bool) bool {
 	return s.rounds > 0 && s.stopReason == StopQuiescent && len(s.dirtyFacts) == 0 && !forceFullEval
 }
 
-func (s *Session) runLoopRound(ctx context.Context, round int, forceFullEval bool) (bool, bool, error) {
+func (s *Session) runLoopRound(ctx context.Context, round, runMutationsStart int, forceFullEval bool) (bool, bool, error) {
 	if err := ctx.Err(); err != nil {
 		s.stopReason = StopContextCancelled
 		return true, true, err
@@ -89,7 +90,7 @@ func (s *Session) runLoopRound(ctx context.Context, round int, forceFullEval boo
 	firedGroups := make(map[string]struct{})
 	firstPass := s.rounds == 1 || (forceFullEval && round == 1)
 
-	roundResult, err := s.executeRound(ctx, round, firstPass, firedGroups)
+	roundResult, err := s.executeRound(ctx, round, runMutationsStart, firstPass, firedGroups)
 	if err != nil {
 		return false, false, err
 	}
@@ -104,7 +105,7 @@ func (s *Session) runLoopRound(ctx context.Context, round int, forceFullEval boo
 	return false, false, nil
 }
 
-func (s *Session) executeRound(ctx context.Context, round int, firstPass bool, firedGroups map[string]struct{}) (roundExecution, error) {
+func (s *Session) executeRound(ctx context.Context, round, runMutationsStart int, firstPass bool, firedGroups map[string]struct{}) (roundExecution, error) {
 	dirtyFacts := s.copyDirtyFacts()
 	dirtySources := s.copyDirtySources()
 	s.clearDirtyFacts()
@@ -114,7 +115,7 @@ func (s *Session) executeRound(ctx context.Context, round int, firstPass bool, f
 		return roundExecution{}, err
 	}
 
-	mutated, active, stopped, err := s.applyRoundMatches(ctx, round, matched, traces, firedGroups)
+	mutated, active, stopped, err := s.applyRoundMatches(ctx, round, runMutationsStart, matched, traces, firedGroups)
 	if err != nil {
 		return roundExecution{}, err
 	}
@@ -152,7 +153,7 @@ func (s *Session) shouldStopAfterRound(result roundExecution, forceStableRound b
 	return false
 }
 
-func (s *Session) applyRoundMatches(ctx context.Context, round int, matched []vm.MatchedRule, traces map[string][]govern.ArbitraceStep, firedGroups map[string]struct{}) (bool, activeRoundMutations, bool, error) {
+func (s *Session) applyRoundMatches(ctx context.Context, round, runMutationsStart int, matched []vm.MatchedRule, traces map[string][]govern.ArbitraceStep, firedGroups map[string]struct{}) (bool, activeRoundMutations, bool, error) {
 	active := activeRoundMutations{
 		asserts:  make(map[string]struct{}),
 		retracts: make(map[string]struct{}),
@@ -184,7 +185,7 @@ func (s *Session) applyRoundMatches(ctx context.Context, round int, matched []vm
 		if rule.Group != "" {
 			firedGroups[rule.Group] = struct{}{}
 		}
-		if s.mutations >= s.opts.MaxMutations {
+		if s.mutations-runMutationsStart >= s.opts.MaxMutations {
 			s.stopReason = StopMaxMutations
 			return mutated, active, true, nil
 		}

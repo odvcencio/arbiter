@@ -95,3 +95,42 @@ func TestBuildContextPreservesExtraContext(t *testing.T) {
 		t.Fatalf("expected action binding, got %+v", ctx)
 	}
 }
+
+func TestEvaluateSourceDeniesWhenMixedAllowAndDeny(t *testing.T) {
+	src := []byte(`
+rule AllowRead {
+	when {
+		action == "read"
+	}
+	then Allow {
+		reason: "allow_read",
+	}
+}
+
+rule DenySensitive {
+	when {
+		resource.restricted == true
+	}
+	then Deny {
+		reason: "restricted",
+	}
+}
+`)
+
+	decision, err := authz.EvaluateSource(src, authz.Request{
+		Actor:  map[string]any{"id": "u_1"},
+		Action: "read",
+		Resource: map[string]any{
+			"restricted": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("EvaluateSource: %v", err)
+	}
+	if decision.Allowed {
+		t.Fatalf("expected explicit Deny rule to block Allow, got %+v", decision)
+	}
+	if len(decision.Matched) != 2 {
+		t.Fatalf("expected both Allow and Deny rules to match, got %+v", decision.Matched)
+	}
+}

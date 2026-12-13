@@ -1,9 +1,12 @@
 package overrides
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -102,6 +105,52 @@ type OverrideEvent struct {
 	Snapshot       BundleSnapshot
 }
 
+// OverrideBackend persists and optionally watches override snapshots.
+type OverrideBackend interface {
+	Load(ctx context.Context) (Snapshot, bool, error)
+	Save(ctx context.Context, snap Snapshot) error
+	Target() string
+	Close() error
+	StartSync(ctx context.Context, onChange func()) error
+}
+
+type fileOverrideBackend struct {
+	path string
+}
+
+func (b *fileOverrideBackend) Load(ctx context.Context) (Snapshot, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Snapshot{}, false, err
+	}
+	snap, err := readSnapshot(b.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, false, nil
+	}
+	if err != nil {
+		return Snapshot{}, false, err
+	}
+	return snap, true, nil
+}
+
+func (b *fileOverrideBackend) Save(ctx context.Context, snap Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return saveSnapshot(b.path, snap)
+}
+
+func (b *fileOverrideBackend) Target() string {
+	return b.path
+}
+
+func (b *fileOverrideBackend) Close() error {
+	return nil
+}
+
+func (b *fileOverrideBackend) StartSync(context.Context, func()) error {
+	return nil
+}
+
 // Store holds in-memory runtime overrides for governed bundles.
 type Store struct {
 	mu          sync.RWMutex
@@ -112,6 +161,7 @@ type Store struct {
 	subscribers map[uint64]overrideSubscription
 	nextSubID   uint64
 	path        string
+	backend     OverrideBackend
 	persistence *persistenceTracker
 }
 
@@ -257,26 +307,146 @@ func (s *Store) UseFile(path string) error {
 	defer s.mu.Unlock()
 	if path == "" {
 		s.path = ""
+		s.backend = nil
 		s.persistence.Configure(false, false, "")
 		return nil
 	}
 
-	next, err := readSnapshot(path)
-	if errors.Is(err, os.ErrNotExist) {
-		next, err = s.stateLocked(), nil
+	backend := &fileOverrideBackend{path: path}
+	next, found, err := backend.Load(context.Background())
+	if err == nil && !found {
+		next = s.stateLocked()
 	}
 	if err == nil {
-		err = saveSnapshot(path, next)
+		err = backend.Save(context.Background(), next)
 	}
 	if err != nil {
 		s.persistence.RecordError(time.Now().UTC(), err)
 		return err
 	}
-	s.setStateLocked(next)
+	s.setStateLocked(cloneSnapshot(next))
 	s.path = path
+	s.backend = backend
 	s.persistence.Configure(true, true, path)
 	s.persistence.RecordSuccess(time.Now().UTC())
 	return nil
+}
+
+// UseBackend attaches a pluggable persistence backend to the override store.
+func (s *Store) UseBackend(ctx context.Context, backend OverrideBackend) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if backend == nil {
+		s.backend = nil
+		s.path = ""
+		s.persistence.Configure(false, false, "")
+		return nil
+	}
+	target := backend.Target()
+	if s.backend == nil && s.path == "" {
+		s.persistence.Configure(true, true, target)
+	}
+
+	snap, found, err := backend.Load(ctx)
+	if err != nil {
+		s.persistence.RecordError(time.Now().UTC(), err)
+		return err
+	}
+	if found {
+		s.setStateLocked(cloneSnapshot(snap))
+	} else {
+		current := s.stateLocked()
+		if snapshotHasEntries(current) {
+			if err := backend.Save(ctx, cloneSnapshot(current)); err != nil {
+				s.persistence.RecordError(time.Now().UTC(), err)
+				return err
+			}
+		}
+	}
+	s.backend = backend
+	s.path = ""
+	s.persistence.Configure(true, true, target)
+	s.persistence.RecordSuccess(time.Now().UTC())
+	return nil
+}
+
+// SyncFromBackend reloads the snapshot from the configured backend, updates
+// in-memory state, and broadcasts changed snapshots to WatchOverrides subscribers.
+func (s *Store) SyncFromBackend(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	backend := s.effectiveBackendLocked()
+	if backend == nil {
+		return nil
+	}
+
+	snap, found, err := backend.Load(ctx)
+	now := time.Now().UTC()
+	if err != nil {
+		s.persistence.RecordError(now, err)
+		return err
+	}
+	s.persistence.RecordSuccess(now)
+	if !found {
+		return nil
+	}
+
+	bundleIDs := s.subscribedBundleIDsLocked()
+	previousByBundle := make(map[string]BundleSnapshot, len(bundleIDs))
+	for _, bundleID := range bundleIDs {
+		previousByBundle[bundleID] = snapshotForBundleLocked(bundleID, s.rules, s.flags, s.flagRules, s.strategies)
+	}
+
+	s.setStateLocked(cloneSnapshot(snap))
+	for _, bundleID := range bundleIDs {
+		updated := snapshotForBundleLocked(bundleID, s.rules, s.flags, s.flagRules, s.strategies)
+		if !bundleSnapshotsEqual(previousByBundle[bundleID], updated) {
+			s.notifyLocked(OverrideEvent{
+				Type:     OverrideEventSnapshot,
+				BundleID: bundleID,
+				Snapshot: updated,
+			})
+		}
+	}
+	return nil
+}
+
+func (s *Store) effectiveBackendLocked() OverrideBackend {
+	if s.path != "" {
+		if fb, ok := s.backend.(*fileOverrideBackend); ok {
+			if fb.path != s.path {
+				return &fileOverrideBackend{path: s.path}
+			}
+			return fb
+		}
+		if s.backend == nil {
+			return &fileOverrideBackend{path: s.path}
+		}
+	}
+	return s.backend
+}
+
+func (s *Store) subscribedBundleIDsLocked() []string {
+	if len(s.subscribers) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.subscribers))
+	out := make([]string, 0, len(s.subscribers))
+	for _, sub := range s.subscribers {
+		if _, ok := seen[sub.bundleID]; ok {
+			continue
+		}
+		seen[sub.bundleID] = struct{}{}
+		out = append(out, sub.bundleID)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // SetRule stores or clears a rule override.
@@ -584,7 +754,7 @@ func (s *Store) Subscribe(bundleID string) (BundleSnapshot, <-chan OverrideEvent
 	}
 	id := s.nextSubID
 	s.nextSubID++
-	ch := make(chan OverrideEvent, 4)
+	ch := make(chan OverrideEvent, 32)
 	s.subscribers[id] = overrideSubscription{bundleID: bundleID, ch: ch}
 	snapshot := snapshotForBundleLocked(bundleID, s.rules, s.flags, s.flagRules, s.strategies)
 	s.mu.Unlock()
@@ -637,10 +807,10 @@ func (s *Store) setStateLocked(snapshot Snapshot) {
 	s.strategies = snapshot.Strategies
 }
 
-// stageUpdateLocked keeps the old state available until the replacement is on disk.
+// stageUpdateLocked keeps the old state available until the replacement is persisted.
 func (s *Store) stageUpdateLocked() Snapshot {
 	previous := s.stateLocked()
-	if s.path != "" {
+	if s.effectiveBackendLocked() != nil {
 		s.setStateLocked(cloneSnapshot(previous))
 	}
 	return previous
@@ -693,8 +863,8 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 }
 
 func (s *Store) persistAndNotifyLocked(event OverrideEvent, changed bool, previous Snapshot) error {
-	if s.path != "" {
-		if err := s.saveLocked(s.path, s.stateLocked()); err != nil {
+	if backend := s.effectiveBackendLocked(); backend != nil && changed {
+		if err := s.saveBackendLocked(backend, s.stateLocked()); err != nil {
 			s.setStateLocked(previous)
 			return err
 		}
@@ -703,6 +873,68 @@ func (s *Store) persistAndNotifyLocked(event OverrideEvent, changed bool, previo
 		s.notifyLocked(event)
 	}
 	return nil
+}
+
+func (s *Store) saveBackendLocked(backend OverrideBackend, snapshot Snapshot) error {
+	err := backend.Save(context.Background(), snapshot)
+	now := time.Now().UTC()
+	if err != nil {
+		s.persistence.RecordError(now, err)
+	} else {
+		s.persistence.RecordSuccess(now)
+	}
+	return err
+}
+
+func snapshotHasEntries(snapshot Snapshot) bool {
+	return len(snapshot.Rules) > 0 ||
+		len(snapshot.Flags) > 0 ||
+		len(snapshot.FlagRules) > 0 ||
+		len(snapshot.Strategies) > 0
+}
+
+func bundleSnapshotsEqual(a, b BundleSnapshot) bool {
+	if a.BundleID != b.BundleID {
+		return false
+	}
+	return maps.EqualFunc(a.Rules, b.Rules, ruleOverridesEqual) &&
+		maps.EqualFunc(a.Flags, b.Flags, flagOverridesEqual) &&
+		maps.EqualFunc(a.FlagRules, b.FlagRules, func(x, y map[int]FlagRuleOverride) bool {
+			return maps.EqualFunc(x, y, flagRuleOverridesEqual)
+		}) &&
+		maps.EqualFunc(a.Strategies, b.Strategies, func(x, y map[string]StrategyOverride) bool {
+			return maps.EqualFunc(x, y, strategyOverridesEqual)
+		})
+}
+
+func ruleOverridesEqual(a, b RuleOverride) bool {
+	return ptrBoolEqual(a.KillSwitch, b.KillSwitch) && ptrUint16Equal(a.Rollout, b.Rollout)
+}
+
+func flagOverridesEqual(a, b FlagOverride) bool {
+	return ptrBoolEqual(a.KillSwitch, b.KillSwitch)
+}
+
+func flagRuleOverridesEqual(a, b FlagRuleOverride) bool {
+	return ptrUint16Equal(a.Rollout, b.Rollout)
+}
+
+func strategyOverridesEqual(a, b StrategyOverride) bool {
+	return ptrBoolEqual(a.KillSwitch, b.KillSwitch) && ptrUint16Equal(a.Rollout, b.Rollout)
+}
+
+func ptrBoolEqual(a, b *bool) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func ptrUint16Equal(a, b *uint16) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (s *Store) saveLocked(path string, snapshot Snapshot) error {
@@ -828,22 +1060,15 @@ func snapshotForBundleLocked(bundleID string, rules map[string]map[string]RuleOv
 }
 
 func (s *Store) notifyLocked(event OverrideEvent) {
-	for _, sub := range s.subscribers {
+	for id, sub := range s.subscribers {
 		if sub.bundleID != event.BundleID {
 			continue
 		}
 		select {
 		case sub.ch <- event:
-			continue
 		default:
-		}
-		select {
-		case <-sub.ch:
-		default:
-		}
-		select {
-		case sub.ch <- event:
-		default:
+			delete(s.subscribers, id)
+			close(sub.ch)
 		}
 	}
 }

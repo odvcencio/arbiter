@@ -23,6 +23,9 @@ type Manifest struct {
 
 // SignManifest produces a sidecar manifest that signs the bundle blob with priv.
 func SignManifest(blob []byte, priv ed25519.PrivateKey, signer, compilerVersion string) Manifest {
+	if len(priv) != ed25519.PrivateKeySize {
+		return Manifest{Algorithm: "ed25519"}
+	}
 	sum := sha256.Sum256(blob)
 	sig := ed25519.Sign(priv, blob)
 	return Manifest{

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
@@ -346,8 +347,19 @@ func decodePostgresFields(payload []byte) (map[string]any, error) {
 }
 
 func deleteMissingPostgresRows(tx postgresTx, target postgresTarget, current map[string]map[string]postgresRowVersion) error {
-	for factType, byKey := range current {
+	factTypes := make([]string, 0, len(current))
+	for factType := range current {
+		factTypes = append(factTypes, factType)
+	}
+	slices.Sort(factTypes)
+	for _, factType := range factTypes {
+		byKey := current[factType]
+		factKeys := make([]string, 0, len(byKey))
 		for factKey := range byKey {
+			factKeys = append(factKeys, factKey)
+		}
+		slices.Sort(factKeys)
+		for _, factKey := range factKeys {
 			if _, err := tx.ExecContext(context.Background(), target.deleteFactQuery(), factType, factKey); err != nil {
 				return fmt.Errorf("postgres delete %s/%s: %w", factType, factKey, err)
 			}

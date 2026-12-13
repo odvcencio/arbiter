@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"sync"
 	"time"
@@ -147,7 +148,7 @@ type JSONLSink struct {
 
 // NewJSONLSink opens a JSONL audit sink.
 func NewJSONLSink(path string) (*JSONLSink, error) {
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +159,9 @@ func NewJSONLSink(path string) (*JSONLSink, error) {
 func (s *JSONLSink) WriteDecision(_ context.Context, event DecisionEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.f == nil {
+		return errors.New("audit sink is closed")
+	}
 
 	enc := json.NewEncoder(s.f)
 	return enc.Encode(event)

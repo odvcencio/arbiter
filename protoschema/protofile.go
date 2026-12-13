@@ -41,6 +41,7 @@ func FromProtoSource(src []byte, message string) (*ir.InputSchema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse proto: %w", err)
 	}
+	defer tree.Release()
 	w := &protoWalker{
 		src:      src,
 		lang:     lang,

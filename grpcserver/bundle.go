@@ -1,6 +1,7 @@
 package grpcserver
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -81,6 +82,62 @@ type PersistenceStatus struct {
 	LastErrorAt   time.Time
 }
 
+// BundleBackend persists and optionally watches registry snapshots.
+type BundleBackend interface {
+	Load(ctx context.Context) (registrySnapshot, bool, error)
+	Save(ctx context.Context, snap registrySnapshot) error
+	Target() string
+	Close() error
+	StartSync(ctx context.Context, onChange func()) error
+}
+
+type fileBundleBackend struct {
+	path string
+}
+
+func (b *fileBundleBackend) Load(ctx context.Context) (registrySnapshot, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return registrySnapshot{}, false, err
+	}
+	data, err := os.ReadFile(b.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return registrySnapshot{}, false, nil
+	}
+	if err != nil {
+		return registrySnapshot{}, false, err
+	}
+	var snapshot registrySnapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return registrySnapshot{}, false, err
+	}
+	if snapshot.History == nil {
+		snapshot.History = make(map[string][]string)
+	}
+	if snapshot.Active == nil {
+		snapshot.Active = make(map[string]string)
+	}
+	return snapshot, true, nil
+}
+
+func (b *fileBundleBackend) Save(ctx context.Context, snap registrySnapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return saveRegistrySnapshot(b.path, snap)
+}
+
+func (b *fileBundleBackend) Target() string {
+	return b.path
+}
+
+func (b *fileBundleBackend) Close() error {
+	return nil
+}
+
+func (b *fileBundleBackend) StartSync(context.Context, func()) error {
+	return nil
+}
+
 // Registry stores published bundles and optional active versions per bundle name.
 type Registry struct {
 	mu          sync.RWMutex
@@ -90,6 +147,7 @@ type Registry struct {
 	subscribers map[uint64]chan bundleEvent
 	nextSubID   uint64
 	path        string
+	backend     BundleBackend
 	persistence *persistenceTracker
 }
 
@@ -231,23 +289,34 @@ func (r *Registry) UseFile(path string) error {
 	defer r.mu.Unlock()
 	if path == "" {
 		r.path = ""
+		r.backend = nil
 		r.persistence.Configure(false, false, "")
 		return nil
 	}
-	if r.path == "" {
+	if r.path == "" && r.backend == nil {
 		r.persistence.Configure(true, true, path)
 	}
 
-	snapshot, bundles, err := readRegistrySnapshot(path)
+	backend := &fileBundleBackend{path: path}
+	snap, found, err := backend.Load(context.Background())
 	if err != nil {
 		r.persistence.RecordError(time.Now().UTC(), err)
 		return err
 	}
-	if snapshot == nil {
-		current := r.snapshotLocked()
-		snapshot = &current
+	var (
+		bundles  map[string]*Bundle
+		snapshot registrySnapshot
+	)
+	if found {
+		snapshot, bundles, err = compileRegistrySnapshot(snap, nil)
+		if err != nil {
+			r.persistence.RecordError(time.Now().UTC(), err)
+			return err
+		}
+	} else {
+		snapshot = r.snapshotLocked()
 	}
-	if err := saveRegistrySnapshot(path, *snapshot); err != nil {
+	if err := backend.Save(context.Background(), snapshot); err != nil {
 		r.persistence.RecordError(time.Now().UTC(), err)
 		return err
 	}
@@ -257,9 +326,114 @@ func (r *Registry) UseFile(path string) error {
 		r.active = snapshot.Active
 	}
 	r.path = path
+	r.backend = backend
 	r.persistence.Configure(true, true, path)
 	r.persistence.RecordSuccess(time.Now().UTC())
 	return nil
+}
+
+// UseBackend attaches a pluggable persistence backend to the registry.
+func (r *Registry) UseBackend(ctx context.Context, backend BundleBackend) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if backend == nil {
+		r.backend = nil
+		r.path = ""
+		r.persistence.Configure(false, false, "")
+		return nil
+	}
+	target := backend.Target()
+	if r.backend == nil && r.path == "" {
+		r.persistence.Configure(true, true, target)
+	}
+
+	snap, found, err := backend.Load(ctx)
+	if err != nil {
+		r.persistence.RecordError(time.Now().UTC(), err)
+		return err
+	}
+	if found {
+		normalized, bundles, err := compileRegistrySnapshot(snap, r.bundles)
+		if err != nil {
+			r.persistence.RecordError(time.Now().UTC(), err)
+			return err
+		}
+		r.bundles = bundles
+		r.history = normalized.History
+		r.active = normalized.Active
+	} else {
+		current := r.snapshotLocked()
+		if len(current.Bundles) > 0 || len(current.History) > 0 || len(current.Active) > 0 {
+			if err := backend.Save(ctx, current); err != nil {
+				r.persistence.RecordError(time.Now().UTC(), err)
+				return err
+			}
+		}
+	}
+	r.backend = backend
+	r.path = ""
+	r.persistence.Configure(true, true, target)
+	r.persistence.RecordSuccess(time.Now().UTC())
+	return nil
+}
+
+// SyncFromBackend reloads the snapshot from the configured backend, updates
+// in-memory state, and notifies local WatchBundles subscribers of changes.
+func (r *Registry) SyncFromBackend(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	backend := r.effectiveBackendLocked()
+	if backend == nil {
+		return nil
+	}
+
+	snap, found, err := backend.Load(ctx)
+	now := time.Now().UTC()
+	if err != nil {
+		r.persistence.RecordError(now, err)
+		return err
+	}
+	if !found {
+		r.persistence.RecordSuccess(now)
+		return nil
+	}
+
+	normalized, newBundles, err := compileRegistrySnapshot(snap, r.bundles)
+	if err != nil {
+		r.persistence.RecordError(time.Now().UTC(), err)
+		return err
+	}
+	r.persistence.RecordSuccess(time.Now().UTC())
+
+	events := diffRegistryEvents(r.bundles, r.active, newBundles, normalized.History, normalized.Active)
+	r.bundles = newBundles
+	r.history = normalized.History
+	r.active = normalized.Active
+	for _, ev := range events {
+		r.notifyLocked(ev)
+	}
+	return nil
+}
+
+func (r *Registry) effectiveBackendLocked() BundleBackend {
+	if r.path != "" {
+		if fb, ok := r.backend.(*fileBundleBackend); ok {
+			if fb.path != r.path {
+				return &fileBundleBackend{path: r.path}
+			}
+			return fb
+		}
+		if r.backend == nil {
+			return &fileBundleBackend{path: r.path}
+		}
+	}
+	return r.backend
 }
 
 // Publish compiles and stores a governed bundle. The newest published version
@@ -506,7 +680,7 @@ func (r *Registry) Subscribe() (<-chan bundleEvent, func()) {
 	}
 	id := r.nextSubID
 	r.nextSubID++
-	ch := make(chan bundleEvent, 4)
+	ch := make(chan bundleEvent, 32)
 	r.subscribers[id] = ch
 	var once sync.Once
 	cancel := func() {
@@ -534,7 +708,7 @@ func (r *Registry) SubscribeBundles(names []string, activeOnly bool) ([]*Bundle,
 	}
 	id := r.nextSubID
 	r.nextSubID++
-	ch := make(chan bundleEvent, 4)
+	ch := make(chan bundleEvent, 32)
 	r.subscribers[id] = ch
 	initial := activeBundlesLocked(r.bundles, r.active, names)
 	if !activeOnly {
@@ -591,27 +765,23 @@ func listBundlesLocked(bundles map[string]*Bundle, history map[string][]string, 
 }
 
 // notifyLocked queues events in mutation order while holding the registry lock.
+// If a slow subscriber overflows its buffer, its channel is closed and removed
+// so WatchBundles ends with codes.Aborted and the client reconnects to resync.
 func (r *Registry) notifyLocked(event bundleEvent) {
-	for _, ch := range r.subscribers {
-		select {
-		case ch <- event:
-			continue
-		default:
-		}
-		select {
-		case <-ch:
-		default:
-		}
+	for id, ch := range r.subscribers {
 		select {
 		case ch <- event:
 		default:
+			delete(r.subscribers, id)
+			close(ch)
 		}
 	}
 }
 
 // persistChangeLocked writes the next snapshot before exposing it to readers.
 func (r *Registry) persistChangeLocked(added, active *Bundle) error {
-	if r.path == "" || (added == nil && active == nil) {
+	backend := r.effectiveBackendLocked()
+	if backend == nil || (added == nil && active == nil) {
 		return nil
 	}
 	snapshot := r.snapshotLocked()
@@ -630,7 +800,7 @@ func (r *Registry) persistChangeLocked(added, active *Bundle) error {
 	if active != nil {
 		snapshot.Active[active.Name] = active.ID
 	}
-	err := saveRegistrySnapshot(r.path, snapshot)
+	err := backend.Save(context.Background(), snapshot)
 	now := time.Now().UTC()
 	if err != nil {
 		r.persistence.RecordError(now, err)
@@ -678,34 +848,135 @@ func recordFromBundle(bundle *Bundle) bundleRecord {
 	}
 }
 
-func readRegistrySnapshot(path string) (*registrySnapshot, map[string]*Bundle, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
+func compileRegistrySnapshot(snapshot registrySnapshot, existing map[string]*Bundle) (registrySnapshot, map[string]*Bundle, error) {
+	bundles := make(map[string]*Bundle, len(snapshot.Bundles))
+	outRecords := make([]bundleRecord, len(snapshot.Bundles))
+	for i, record := range snapshot.Bundles {
+		if prev, ok := existing[record.ID]; ok && canReuseBundle(prev, record) {
+			bundles[prev.ID] = prev
+			outRecords[i] = recordFromBundle(prev)
+			continue
+		}
+		bundle, err := compileBundleRecord(record)
+		if err != nil {
+			return registrySnapshot{}, nil, fmt.Errorf("load bundle %s: %w", record.ID, err)
+		}
+		bundles[bundle.ID] = bundle
+		outRecords[i] = recordFromBundle(bundle)
 	}
+	history := make(map[string][]string, len(snapshot.History))
+	for name, ids := range snapshot.History {
+		history[name] = append([]string(nil), ids...)
+	}
+	active := make(map[string]string, len(snapshot.Active))
+	for name, id := range snapshot.Active {
+		active[name] = id
+	}
+	return registrySnapshot{
+		Bundles: outRecords,
+		History: history,
+		Active:  active,
+	}, bundles, nil
+}
+
+func canReuseBundle(prev *Bundle, record bundleRecord) bool {
+	if prev == nil || prev.ID != record.ID || prev.Name != record.Name || prev.Checksum != record.Checksum || !prev.Published.Equal(record.Published) {
+		return false
+	}
+	if len(record.RulesArtifact) == 0 {
+		return !prev.pinnedRules
+	}
+	return record.RulesDigest == "" || record.RulesDigest == prev.rulesDigest
+}
+
+func diffRegistryEvents(
+	oldBundles map[string]*Bundle,
+	oldActive map[string]string,
+	newBundles map[string]*Bundle,
+	newHistory map[string][]string,
+	newActive map[string]string,
+) []bundleEvent {
+	var added []*Bundle
+	for id, b := range newBundles {
+		oldB, ok := oldBundles[id]
+		if !ok || (b.pinnedRules && b.rulesDigest != oldB.rulesDigest) {
+			added = append(added, b)
+		}
+	}
+	slices.SortFunc(added, func(a, b *Bundle) int {
+		switch {
+		case a.Published.Before(b.Published):
+			return -1
+		case a.Published.After(b.Published):
+			return 1
+		case a.ID < b.ID:
+			return -1
+		case a.ID > b.ID:
+			return 1
+		default:
+			return 0
+		}
+	})
+
+	events := make([]bundleEvent, 0, len(added))
+	lastPublishedByName := make(map[string]string)
+	for _, b := range added {
+		events = append(events, bundleEvent{
+			Type:   bundleEventPublished,
+			Bundle: b,
+		})
+		lastPublishedByName[b.Name] = b.ID
+	}
+
+	activeNames := make([]string, 0, len(newActive))
+	for name := range newActive {
+		activeNames = append(activeNames, name)
+	}
+	slices.Sort(activeNames)
+
+	for _, name := range activeNames {
+		newID := newActive[name]
+		oldID := oldActive[name]
+		if newID == "" || newID == oldID {
+			continue
+		}
+		bundle, ok := newBundles[newID]
+		if !ok || bundle == nil {
+			continue
+		}
+		if lastPublishedByName[name] == newID {
+			continue
+		}
+		hist := newHistory[name]
+		oldPos := slices.Index(hist, oldID)
+		newPos := slices.Index(hist, newID)
+		if oldID != "" && oldPos >= 0 && newPos >= 0 && newPos < oldPos {
+			events = append(events, bundleEvent{
+				Type:             bundleEventRolledBack,
+				Bundle:           bundle,
+				PreviousBundleID: oldID,
+			})
+			continue
+		}
+		events = append(events, bundleEvent{
+			Type:   bundleEventActivated,
+			Bundle: bundle,
+		})
+	}
+	return events
+}
+
+func readRegistrySnapshot(path string) (*registrySnapshot, map[string]*Bundle, error) {
+	backend := &fileBundleBackend{path: path}
+	snap, found, err := backend.Load(context.Background())
+	if err != nil || !found {
+		return nil, nil, err
+	}
+	normalized, bundles, err := compileRegistrySnapshot(snap, nil)
 	if err != nil {
 		return nil, nil, err
 	}
-	var snapshot registrySnapshot
-	if err := json.Unmarshal(data, &snapshot); err != nil {
-		return nil, nil, err
-	}
-	bundles := make(map[string]*Bundle, len(snapshot.Bundles))
-	for i, record := range snapshot.Bundles {
-		bundle, err := compileBundleRecord(record)
-		if err != nil {
-			return nil, nil, fmt.Errorf("load bundle %s: %w", record.ID, err)
-		}
-		bundles[bundle.ID] = bundle
-		snapshot.Bundles[i] = recordFromBundle(bundle)
-	}
-	if snapshot.History == nil {
-		snapshot.History = make(map[string][]string)
-	}
-	if snapshot.Active == nil {
-		snapshot.Active = make(map[string]string)
-	}
-	return &snapshot, bundles, nil
+	return &normalized, bundles, nil
 }
 
 func compileBundleRecord(record bundleRecord) (*Bundle, error) {

@@ -62,13 +62,14 @@ kubectl -n arbiter-system apply -f deploy/k8s.yaml
 kubectl rollout status deploy/arbiter -n arbiter-system
 ```
 
-The reference deployment enables:
+The reference deployment sets `namespace: arbiter-system` and enables:
 
-- file-backed state with `--data-dir /var/lib/arbiter`
+- file-backed state with `--data-dir /var/lib/arbiter` (or multi-replica shared PostgreSQL persistence with `--postgres-dsn`)
+- hardened pod and container `securityContext` (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, dropped capabilities, `RuntimeDefault` seccomp)
 - bearer auth with `--auth-token-file /var/run/secrets/arbiter/token`
 - gRPC message bounds with `--max-recv-bytes` and `--max-send-bytes`
 - per-caller rate limits
-- per-owner expert-session caps
+- per-owner expert-session caps and caller-scoped session ownership
 
 Published stateless rules and their segment code are pinned in the registry,
 and agents receive that artifact with bundle sync. Registry records created by
@@ -76,11 +77,13 @@ older builds acquire an artifact when first loaded by a build that supports
 it. Compare decisions before upgrading that first time. See the
 [policy upgrade guide](policy-upgrades.md).
 
-Set `arbiter-runtime --delivery-log <path>` on persistent storage to preserve
+Set `arbiter-runtime --checkpoint <dir>` on persistent storage to preserve continuous arbiter working memory, `emitted` outcome dedup keys, temporal cooldowns/debounces, and last-known-good source snapshots across process restarts. Pair it with `--delivery-log <path>` to preserve
 staged deliveries and retries across process restarts. The runner stages the
 whole outcome batch, then drains it through the bounded active queue. If a
 process stops while a sink call is in flight, the journal marks the delivery
 ambiguous. Check whether the sink acted before acknowledging or requeueing it.
+
+If a continuous workflow needs local semantic retrieval or outcome memory, wire [the `contrib/corkscrew` nested module](../contrib/corkscrew/README.md) in-process (`Plugin.BindRunnerOptions`) or run `arbiter-corkscrew` alongside `arbiter-runtime --capability-grpc`.
 
 Apply the same rule to `arbiter-runtime`: protect `--grpc` with `--auth-token` / `--auth-token-file`, and use `--tls-cert`, `--tls-key`, and optionally `--tls-client-ca` when the runtime control RPC leaves localhost.
 

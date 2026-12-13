@@ -5,7 +5,6 @@ package factsource
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -257,9 +256,9 @@ func censysRequest(auth censysAuth, reqURL string) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBoundedHTTPBody(resp.Body, maxHTTPResponseBytes, "censys")
 	if err != nil {
-		return nil, fmt.Errorf("censys: read response: %w", err)
+		return nil, err
 	}
 
 	if resp.StatusCode != http.StatusOK {

@@ -753,10 +753,14 @@ func (vm *VM) evalCondition(instrs []byte, off, length uint32, dc DataContext) b
 		return true
 	}
 
-	end := off + length
-	if uint32(len(instrs)) < end {
-		end = uint32(len(instrs))
+	if uint64(off) >= uint64(len(instrs)) {
+		return false
 	}
+	end64 := uint64(off) + uint64(length)
+	if end64 > uint64(len(instrs)) {
+		end64 = uint64(len(instrs))
+	}
+	end := uint32(end64)
 	ip := off
 	idc, _ := dc.(IndexedDataContext)
 	vm.idc = idc

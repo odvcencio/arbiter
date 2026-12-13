@@ -1,41 +1,39 @@
-# Arbiter Agent Instructions
+# Arbiter
 
-## What This Is
+Arbiter is a compact language for governed outcomes. This repository holds the Go compiler, the bytecode VM, the CLI and the runtimes. It compiles `.arb` files to bytecode and evaluates them in four modes: stateless rules, feature flags, expert inference (forward chaining) and continuous arbiters (always-on workflows). Module path: `m31labs.dev/arbiter`.
 
-Arbiter is a compact language for governed outcomes. The compiler (this repo) is written in Go. It compiles `.arb` files to bytecode and evaluates them via a VM. Four evaluation modes: stateless eval, feature flags, expert inference (forward-chaining), and continuous arbiters (always-on workflows). Module path: `m31labs.dev/arbiter`.
+If you are helping someone use Arbiter as a dependency rather than change it, read the [using-arbiter skill](https://github.com/odvcencio/m31labs-skills/blob/main/skills/using-arbiter/SKILL.md) instead.
 
-For agents helping someone use Arbiter as a dependency, read the canonical skill first: [using-arbiter](https://github.com/odvcencio/m31labs-skills/blob/main/skills/using-arbiter/SKILL.md).
+## Build and test
 
-## Build & Test
+These are the commands CI runs (`.github/workflows/ci.yml`):
 
 ```bash
-go test ./... -count=1 -short -timeout=120s   # run tests
-go vet ./...                                    # lint
-go build ./cmd/arbiter                          # build CLI
-go build ./cmd/arbiter-agent                    # build agent
-go run ./cmd/arbiter check testdata/fraud.arb   # validate a rule file
+go test ./... -count=1 -short -timeout=120s      # full suite
+go vet ./...
+go run ./cmd/arbiter check testdata/fraud.arb    # validate a rule file
+go build -tags grammar_blobs_external ./cmd/arbiter
 ```
 
-## Commits
+- CI also builds `./cmd/arbiter-agent`, `./cmd/arbiter-runtime`, `./cmd/arbiter-lsp` and, with `GOOS=js GOARCH=wasm`, `./cmd/arbiter-wasm`, all with `-tags grammar_blobs_external`. `deploy/Dockerfile` uses the same tag.
+- `make generate` regenerates `grammar/grammar.bin` (the embedded parse table) and `grammar/grammar.json` after a grammar change.
+- `make proto` regenerates `api/arbiter/v1/*.pb.go` from `proto/arbiter/v1/*.proto`. It needs `protoc`, `protoc-gen-go` and `protoc-gen-go-grpc` on `PATH`.
 
-- Use `buckley commit --yes -min -graft` — not `git commit`.
-- No Co-Authored-By lines.
-- Never commit spec docs, plans, or design documents.
-- Entity extraction always on (never `--skip-entities`).
+## Determinism
 
-## Agent Coordination
+The game AI runtime (`gameai/`) must give the same decisions on every target.
 
-- Register with a tree species name: `graft workon --as "{name}"` (birch, cedar, maple, oak, etc.)
-- Run `graft coord check` before committing.
-- Sign off when done: `graft workon --done --as "{name}"`
+- `scripts/check-no-fma.sh` (`make fma-check`) fails if the arm64 build fuses a multiply and an add in Arbiter code. CI runs it on every pull request.
+- `make parity` runs the cross-target check (amd64 v1 and v3, js/wasm, arm64). Set `PARITY_ARM64_HOST` to a native arm64 macOS SSH host first. The `parity` workflow runs the same matrix in CI.
 
-## Deploy
+## Releases and deploy
 
-- Dockerfile: `deploy/Dockerfile` — multi-stage Alpine build, entry point `arbiter serve --grpc :8081`
-- K8s manifests: `deploy/k8s.yaml` — the image ships as `replace-with-your-registry/arbiter:latest`; set it to your own registry before applying
-- Use `kubectl`, not docker compose or Helm.
+- A `v*` tag runs `.github/workflows/release.yml` (GoReleaser).
+- `deploy/Dockerfile` builds an Alpine image. Its default command is `arbiter serve --grpc 0.0.0.0:8081 --data-dir /var/lib/arbiter`.
+- `deploy/k8s.yaml` ships the image as `replace-with-your-registry/arbiter:latest`; set your own registry before you apply it.
+- Deploy with `kubectl`, not Docker Compose or Helm.
 
-## Key Directories
+## Key directories
 
 | Path | Purpose |
 |------|---------|
@@ -50,10 +48,12 @@ go run ./cmd/arbiter check testdata/fraud.arb   # validate a rule file
 | `strategy/` | Strategy declaration evaluation |
 | `flags/` | Feature flag resolution |
 | `dataplane/` | Data plane and fact sources |
-| `cmd/arbiter/` | CLI (check, compile, eval, diff, replay, serve, etc.) |
+| `cmd/arbiter/` | CLI (check, compile, eval, diff, replay, serve, and more) |
 | `sdks/` | TypeScript (in-process WASM), Python, Rust client SDKs |
 | `examples/` | Example `.arb` files |
 
-## Prose: Plain language
+## Commits and prose (M31 Labs agents)
 
-Write plainly: lead with the point, use common words and the active voice, keep each term consistent, back claims with evidence (numbers, links, test output), and say what you did not verify. M31 agents: see decision 0012 and the `writing-plainly` skill in hypha://m31labs/hyphae.
+- Commit with `buckley commit --yes --minimal-output`, not `git commit`. It pushes the branch by default. Do not add Co-Authored-By lines, and do not pass `--skip-entities`.
+- Specs, plans and design documents live in `hypha://m31labs/arbiter`, not in this repository.
+- Prose follows decision 0012 and the `writing-plainly` skill in `hypha://m31labs/hyphae`.

@@ -70,5 +70,6 @@ func detectDeadCode(program *ir.Program) []Diagnostic {
 		}
 	}
 
+	out = append(out, analyzeProgram(program)...)
 	return out
 }

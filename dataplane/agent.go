@@ -32,8 +32,9 @@ type syncTarget struct {
 }
 
 type overrideBinding struct {
-	bundleID string
-	cancel   context.CancelFunc
+	bundleID   string
+	generation uint64
+	cancel     context.CancelFunc
 }
 
 type preparedOverrideSync struct {
@@ -67,10 +68,37 @@ type Agent struct {
 	readySeen   map[string]struct{}
 
 	overrideMu       sync.Mutex
+	overrideSeq      uint64
 	overrideBindings map[string]overrideBinding
+	overrideWG       sync.WaitGroup
 
 	statusMu sync.RWMutex
 	statuses map[string]BundleSyncStatus
+}
+
+// Close cancels active background override watches and waits for them to exit.
+func (a *Agent) Close() error {
+	if a == nil {
+		return nil
+	}
+	a.cancelOverrideWatches()
+	a.overrideWG.Wait()
+	return nil
+}
+
+func (a *Agent) cancelOverrideWatches() {
+	a.overrideMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.overrideBindings))
+	for name, b := range a.overrideBindings {
+		if b.cancel != nil {
+			cancels = append(cancels, b.cancel)
+		}
+		delete(a.overrideBindings, name)
+	}
+	a.overrideMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
 }
 
 // New creates a local sync agent backed by one control-plane client.
@@ -216,7 +244,12 @@ func (a *Agent) Bootstrap(ctx context.Context, locator BundleLocator) error {
 		a.recordBundleError(firstNonEmpty(locator.Name, locator.BundleID), err)
 		return err
 	}
-	if bundle != nil && locator.Name != "" && locator.BundleID == "" {
+	if bundle == nil {
+		err = errors.New("get bundle: nil bundle returned by control plane")
+		a.recordBundleError(firstNonEmpty(locator.Name, locator.BundleID), err)
+		return err
+	}
+	if locator.Name != "" && locator.BundleID == "" {
 		bundle.Active = true
 	}
 	return a.applyBundle(ctx, *bundle)
@@ -258,6 +291,8 @@ func (a *Agent) RunMany(ctx context.Context, bundleNames []string) error {
 
 func (a *Agent) runAll(ctx context.Context, targets []syncTarget) error {
 	defer close(a.updates)
+	defer a.overrideWG.Wait()
+	defer a.cancelOverrideWatches()
 
 	a.initTracking(targets)
 
@@ -543,9 +578,12 @@ func (a *Agent) activateOverrideSync(prepared *preparedOverrideSync) {
 		return
 	}
 	a.overrideMu.Lock()
+	a.overrideSeq++
+	gen := a.overrideSeq
 	a.overrideBindings[prepared.locator.Name] = overrideBinding{
-		bundleID: prepared.locator.BundleID,
-		cancel:   prepared.cancel,
+		bundleID:   prepared.locator.BundleID,
+		generation: gen,
+		cancel:     prepared.cancel,
 	}
 	a.overrideMu.Unlock()
 
@@ -556,10 +594,21 @@ func (a *Agent) activateOverrideSync(prepared *preparedOverrideSync) {
 		a.overrideStore.RestoreBundle(prepared.oldBundleID, overrides.Snapshot{})
 	}
 	a.recordOverrideStatus(prepared.locator.Name, prepared.locator.BundleID, time.Now().UTC())
-	go a.runOverrideWatch(prepared.watchCtx, prepared.locator)
+	a.overrideWG.Add(1)
+	go func() {
+		defer a.overrideWG.Done()
+		a.runOverrideWatch(prepared.watchCtx, prepared.locator, gen)
+	}()
 }
 
-func (a *Agent) runOverrideWatch(ctx context.Context, locator OverrideLocator) {
+func (a *Agent) isCurrentOverrideGeneration(name string, gen uint64) bool {
+	a.overrideMu.Lock()
+	defer a.overrideMu.Unlock()
+	binding, ok := a.overrideBindings[name]
+	return ok && binding.generation == gen
+}
+
+func (a *Agent) runOverrideWatch(ctx context.Context, locator OverrideLocator, gen uint64) {
 	backoff := initialSyncBackoff
 	connected := false
 	for {
@@ -569,30 +618,38 @@ func (a *Agent) runOverrideWatch(ctx context.Context, locator OverrideLocator) {
 
 		stream, err := a.overrideCP.WatchOverrides(ctx, locator)
 		if err != nil {
-			a.recordOverrideError(locator.Name, locator.BundleID, fmt.Errorf("watch overrides: %w", err))
+			if a.isCurrentOverrideGeneration(locator.Name, gen) {
+				a.recordOverrideError(locator.Name, locator.BundleID, fmt.Errorf("watch overrides: %w", err))
+			}
 			if err := sleepBackoff(ctx, &backoff); err != nil {
 				return
 			}
 			continue
 		}
 
-		if connected {
+		if connected && a.isCurrentOverrideGeneration(locator.Name, gen) {
 			a.recordOverrideReconnect(locator.Name, locator.BundleID)
 		}
 		connected = true
-		a.setOverrideWatchConnected(locator.Name, locator.BundleID, true)
+		if a.isCurrentOverrideGeneration(locator.Name, gen) {
+			a.setOverrideWatchConnected(locator.Name, locator.BundleID, true)
+		}
 		backoff = initialSyncBackoff
 
 		err = a.consumeOverrideStream(ctx, locator, stream)
 		_ = stream.Close()
-		a.setOverrideWatchConnected(locator.Name, locator.BundleID, false)
+		if a.isCurrentOverrideGeneration(locator.Name, gen) {
+			a.setOverrideWatchConnected(locator.Name, locator.BundleID, false)
+		}
 		if err == nil {
 			continue
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		a.recordOverrideError(locator.Name, locator.BundleID, err)
+		if a.isCurrentOverrideGeneration(locator.Name, gen) {
+			a.recordOverrideError(locator.Name, locator.BundleID, err)
+		}
 		if err := sleepBackoff(ctx, &backoff); err != nil {
 			return
 		}

@@ -595,13 +595,13 @@ func (l *sourceUnitLoader) readSource(path string) ([]byte, error) {
 func (l *sourceUnitLoader) expand(path string) ([]byte, error) {
 	var out strings.Builder
 	generatedLine := 1
-	if err := l.expandInto(path, &out, &generatedLine); err != nil {
+	if err := l.expandInto(path, nil, &out, &generatedLine); err != nil {
 		return nil, err
 	}
 	return []byte(out.String()), nil
 }
 
-func (l *sourceUnitLoader) expandInto(path string, out *strings.Builder, generatedLine *int) error {
+func (l *sourceUnitLoader) expandInto(path string, preloaded []byte, out *strings.Builder, generatedLine *int) error {
 	if _, ok := l.seen[path]; ok {
 		return nil
 	}
@@ -610,9 +610,13 @@ func (l *sourceUnitLoader) expandInto(path string, out *strings.Builder, generat
 		return fmt.Errorf("include cycle: %s", strings.Join(cycle, " -> "))
 	}
 
-	source, err := l.readSource(path)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", path, err)
+	source := preloaded
+	if source == nil {
+		var err error
+		source, err = l.readSource(path)
+		if err != nil {
+			return fmt.Errorf("read %s: %w", path, err)
+		}
 	}
 	tree, err := parseTreeWithLanguage(source, l.lang)
 	if err != nil {
@@ -653,11 +657,11 @@ func (l *sourceUnitLoader) expandInto(path string, out *strings.Builder, generat
 				Line:     inclLine,
 				Col:      1,
 			})
-			_, resolved, err := l.resolver.Resolve(includePath, filepath.Dir(path))
+			inclSource, resolved, err := l.resolver.Resolve(includePath, filepath.Dir(path))
 			if err != nil {
 				return fmt.Errorf("%s: %w", path, err)
 			}
-			if err := l.expandInto(resolved, out, generatedLine); err != nil {
+			if err := l.expandInto(resolved, inclSource, out, generatedLine); err != nil {
 				return err
 			}
 			continue

@@ -813,7 +813,7 @@ impl ArbiterClient {
             EvaluateRulesRequest {
                 bundle_id: bundle_id.into(),
                 bundle_name: String::new(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.evaluate_rules(request).await },
@@ -831,7 +831,7 @@ impl ArbiterClient {
             EvaluateRulesRequest {
                 bundle_id: String::new(),
                 bundle_name: bundle_name.into(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.evaluate_rules(request).await },
@@ -851,7 +851,7 @@ impl ArbiterClient {
                 bundle_id: bundle_id.into(),
                 bundle_name: String::new(),
                 strategy_name: strategy_name.into(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.evaluate_strategy(request).await },
@@ -871,7 +871,7 @@ impl ArbiterClient {
                 bundle_id: String::new(),
                 bundle_name: bundle_name.into(),
                 strategy_name: strategy_name.into(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.evaluate_strategy(request).await },
@@ -891,7 +891,7 @@ impl ArbiterClient {
                 bundle_id: String::new(),
                 bundle_name: bundle_name.into(),
                 flag_key: flag_key.into(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.resolve_flag(request).await },
@@ -911,7 +911,7 @@ impl ArbiterClient {
                 bundle_id: bundle_id.into(),
                 bundle_name: String::new(),
                 flag_key: flag_key.into(),
-                context: Some(json_to_struct(context)),
+                context: Some(try_json_to_struct(context)?),
                 request_id: request_id.into(),
             },
             |mut client, request| async move { client.resolve_flag(request).await },
@@ -929,7 +929,7 @@ impl ArbiterClient {
             StartSessionRequest {
                 bundle_id: String::new(),
                 bundle_name: bundle_name.into(),
-                envelope: Some(json_to_struct(envelope)),
+                envelope: Some(try_json_to_struct(envelope)?),
                 facts,
             },
             |mut client, request| async move { client.start_session(request).await },
@@ -947,7 +947,7 @@ impl ArbiterClient {
             StartSessionRequest {
                 bundle_id: bundle_id.into(),
                 bundle_name: String::new(),
-                envelope: Some(json_to_struct(envelope)),
+                envelope: Some(try_json_to_struct(envelope)?),
                 facts,
             },
             |mut client, request| async move { client.start_session(request).await },
@@ -1157,6 +1157,24 @@ impl ArbiterClient {
             request.metadata_mut().insert(key, value);
         }
         Ok(request)
+    }
+}
+
+pub fn try_json_to_struct(value: JsonValue) -> Result<Struct, Status> {
+    match value {
+        JsonValue::Object(map) => {
+            let mut fields = std::collections::BTreeMap::new();
+            for (k, v) in map {
+                fields.insert(k, try_json_to_proto(v)?);
+            }
+            Ok(Struct { fields })
+        }
+        JsonValue::Null => Ok(Struct {
+            fields: Default::default(),
+        }),
+        other => Err(Status::invalid_argument(format!(
+            "expected JSON object for protobuf Struct, got {other}"
+        ))),
     }
 }
 
@@ -1440,6 +1458,35 @@ impl CapabilityService for CapabilityPlugin {
     }
 }
 
+fn try_json_to_proto(value: JsonValue) -> Result<Value, Status> {
+    let kind = match value {
+        JsonValue::Null => Kind::NullValue(0),
+        JsonValue::Bool(v) => Kind::BoolValue(v),
+        JsonValue::Number(v) => {
+            let n = v.as_f64().ok_or_else(|| {
+                Status::invalid_argument(format!("number {v} cannot be represented as f64"))
+            })?;
+            Kind::NumberValue(n)
+        }
+        JsonValue::String(v) => Kind::StringValue(v),
+        JsonValue::Array(values) => {
+            let mut out = Vec::with_capacity(values.len());
+            for item in values {
+                out.push(try_json_to_proto(item)?);
+            }
+            Kind::ListValue(prost_types::ListValue { values: out })
+        }
+        JsonValue::Object(values) => {
+            let mut fields = std::collections::BTreeMap::new();
+            for (k, v) in values {
+                fields.insert(k, try_json_to_proto(v)?);
+            }
+            Kind::StructValue(Struct { fields })
+        }
+    };
+    Ok(Value { kind: Some(kind) })
+}
+
 fn json_to_proto(value: JsonValue) -> Value {
     let kind = match value {
         JsonValue::Null => Kind::NullValue(0),
@@ -1460,7 +1507,11 @@ fn json_to_proto(value: JsonValue) -> Value {
 }
 
 fn normalize_endpoint(dst: String) -> String {
-    if dst.contains("://") {
+    if let Some(rest) = dst.strip_prefix("grpcs://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = dst.strip_prefix("grpc://") {
+        format!("http://{rest}")
+    } else if dst.contains("://") {
         dst
     } else {
         format!("http://{dst}")
@@ -1531,5 +1582,27 @@ mod tests {
         assert!(report.available);
         assert!(!report.compatible);
         assert!(report.reason.contains("expected operator_contract_version"));
+    }
+
+    #[test]
+    fn try_json_to_struct_rejects_non_object() {
+        let err = try_json_to_struct(serde_json::json!([1, 2, 3])).unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument);
+    }
+
+    #[test]
+    fn normalize_endpoint_maps_grpc_schemes() {
+        assert_eq!(
+            normalize_endpoint("grpc://127.0.0.1:8081".to_string()),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(
+            normalize_endpoint("grpcs://arbiter.internal:8443".to_string()),
+            "https://arbiter.internal:8443"
+        );
+        assert_eq!(
+            normalize_endpoint("127.0.0.1:8081".to_string()),
+            "http://127.0.0.1:8081"
+        );
     }
 }

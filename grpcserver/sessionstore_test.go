@@ -1,6 +1,7 @@
 package grpcserver
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -99,5 +100,37 @@ func TestSessionStoreStatusReportsBundleBreakdownAndLimits(t *testing.T) {
 	}
 	if status.Bundles[1].BundleID != "bundle_b" || status.Bundles[1].Active != 2 {
 		t.Fatalf("unexpected second bundle status: %+v", status.Bundles[1])
+	}
+}
+
+func TestSessionStoreRandomIDsAndEvictionCallback(t *testing.T) {
+	store := NewSessionStore()
+	store.SetTTL(time.Minute)
+	store.SetMaxCount(2)
+
+	var evicted []string
+	store.SetOnEvict(func(s *ExpertSession) {
+		evicted = append(evicted, s.ID)
+	})
+
+	s1 := store.Create("bundle_a", nil, &expert.Session{})
+	if !strings.HasPrefix(s1.ID, "sess_") || len(s1.ID) != len("sess_")+32 {
+		t.Fatalf("unexpected session ID format %q", s1.ID)
+	}
+	s1.LastAccess = time.Now().UTC().Add(-2 * time.Minute)
+
+	// Expired session s1 should trigger onEvict on next Create.
+	s2 := store.Create("bundle_a", nil, &expert.Session{})
+	if len(evicted) != 1 || evicted[0] != s1.ID {
+		t.Fatalf("expected TTL eviction callback for %q, got %v", s1.ID, evicted)
+	}
+
+	s2.LastAccess = time.Now().UTC().Add(-10 * time.Second)
+	s3 := store.Create("bundle_a", nil, &expert.Session{})
+	s3.LastAccess = time.Now().UTC().Add(-5 * time.Second)
+	// Exceeding maxCount (2) should evict oldest live session s2 via callback.
+	_ = store.Create("bundle_a", nil, &expert.Session{})
+	if len(evicted) != 2 || evicted[1] != s2.ID {
+		t.Fatalf("expected capacity eviction callback for %q, got %v", s2.ID, evicted)
 	}
 }

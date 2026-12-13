@@ -3,6 +3,7 @@ package grpcserver
 import (
 	"encoding/json"
 	"net/http"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -41,6 +42,9 @@ func NewHTTPServerWithStatusAndReadiness(addr string, reg *prometheus.Registry, 
 // machine-readable issue catalog on /status/issues.
 func NewHTTPServerWithStatusAndReadinessAndCatalog(addr string, reg *prometheus.Registry, status func() any, readiness func() (bool, string), catalog func() any) *http.Server {
 	mux := http.NewServeMux()
+	if reg == nil {
+		reg = prometheus.NewRegistry()
+	}
 
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 
@@ -82,7 +86,10 @@ func NewHTTPServerWithStatusAndReadinessAndCatalog(addr string, reg *prometheus.
 	}
 
 	return &http.Server{
-		Addr:    addr,
-		Handler: mux,
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
 	}
 }

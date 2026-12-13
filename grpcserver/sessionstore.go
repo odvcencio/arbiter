@@ -1,6 +1,8 @@
 package grpcserver
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"sync"
@@ -18,6 +20,7 @@ type SessionStore struct {
 	ttl      time.Duration
 	maxCount int
 	maxOwner int
+	onEvict  func(*ExpertSession)
 }
 
 // ExpertSession is one live expert session.
@@ -26,6 +29,7 @@ type ExpertSession struct {
 	ID         string
 	Owner      string
 	BundleID   string
+	BundleName string
 	Envelope   map[string]any
 	Session    *expert.Session
 	CreatedAt  time.Time
@@ -64,6 +68,22 @@ func (ss *SessionStore) Create(bundleID string, envelope map[string]any, session
 	return handle
 }
 
+// SetOnEvict registers a callback invoked when a session is pruned or evicted.
+func (ss *SessionStore) SetOnEvict(fn func(*ExpertSession)) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	ss.onEvict = fn
+}
+
+func (ss *SessionStore) newSessionIDLocked() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return "sess_" + hex.EncodeToString(raw[:])
+	}
+	ss.nextID++
+	return fmt.Sprintf("sess_%d", ss.nextID)
+}
+
 // CreateForOwner registers a new session for one owner identity.
 func (ss *SessionStore) CreateForOwner(owner, bundleID string, envelope map[string]any, session *expert.Session) (*ExpertSession, error) {
 	ss.mu.Lock()
@@ -75,8 +95,7 @@ func (ss *SessionStore) CreateForOwner(owner, bundleID string, envelope map[stri
 	}
 	ss.evictIfNeededLocked()
 
-	ss.nextID++
-	id := fmt.Sprintf("sess_%d", ss.nextID)
+	id := ss.newSessionIDLocked()
 	handle := &ExpertSession{
 		ID:         id,
 		Owner:      owner,
@@ -140,6 +159,9 @@ func (ss *SessionStore) pruneExpiredLocked(now time.Time) {
 		if now.Sub(handle.LastAccess) > ss.ttl {
 			handle.closed.Store(true)
 			delete(ss.sessions, id)
+			if ss.onEvict != nil {
+				ss.onEvict(handle)
+			}
 		}
 	}
 }
@@ -157,8 +179,12 @@ func (ss *SessionStore) evictIfNeededLocked() {
 		}
 	}
 	if oldestID != "" {
-		ss.sessions[oldestID].closed.Store(true)
+		handle := ss.sessions[oldestID]
+		handle.closed.Store(true)
 		delete(ss.sessions, oldestID)
+		if ss.onEvict != nil {
+			ss.onEvict(handle)
+		}
 	}
 }
 

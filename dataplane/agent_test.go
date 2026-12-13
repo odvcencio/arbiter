@@ -435,3 +435,21 @@ func (f *fakeMultiControlPlane) send(name string, event BundleEvent) {
 }
 
 var _ ControlPlane = (*fakeMultiControlPlane)(nil)
+
+type nilBundleControlPlane struct{}
+
+func (nilBundleControlPlane) GetBundle(context.Context, BundleLocator) (*Bundle, error) {
+	return nil, nil
+}
+
+func (nilBundleControlPlane) WatchBundles(context.Context, WatchRequest) (BundleStream, error) {
+	return nil, nil
+}
+
+func TestBootstrapRejectsNilBundleFromControlPlane(t *testing.T) {
+	agent := New(nilBundleControlPlane{})
+	err := agent.Bootstrap(context.Background(), BundleLocator{Name: "checkout"})
+	if err == nil {
+		t.Fatal("expected Bootstrap to fail cleanly when control plane returns nil bundle")
+	}
+}

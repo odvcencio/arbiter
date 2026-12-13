@@ -155,6 +155,9 @@ func UnmarshalProgram(data []byte) (*Program, error) {
 			return nil, fmt.Errorf("decode rules: %w", err)
 		}
 	}
+	if (p.ruleset == nil && len(p.rules) > 0) || (p.ruleset != nil && len(p.rules) != len(p.ruleset.Rules)) {
+		return nil, errors.New("corrupt precompiled expert program: rule count mismatch")
+	}
 	p.segments = govern.NewSegmentSet()
 	for _, seg := range meta.Segments {
 		blob, err := next()

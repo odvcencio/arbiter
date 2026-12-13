@@ -18,10 +18,11 @@ type (
 	Options     = engine.Options
 	Outcome     = engine.Outcome
 	Program     = engine.Program
-	Result      = engine.Result
-	Rule        = engine.Rule
-	Session     = engine.Session
-	StopReason  = engine.StopReason
+	Result       = engine.Result
+	Rule         = engine.Rule
+	Session      = engine.Session
+	SessionState = engine.SessionState
+	StopReason   = engine.StopReason
 	SyncSummary = engine.SyncSummary
 )
 

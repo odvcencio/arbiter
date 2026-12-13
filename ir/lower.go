@@ -535,7 +535,12 @@ func (l *lowerer) lowerRule(n *gotreesitter.Node) (Rule, error) {
 		switch child.Type(l.lang) {
 		case "rule_priority":
 			if priNode := child.ChildByFieldName("priority", l.lang); priNode != nil {
-				rule.Priority = int32(parseutil.ParseInt(l.text(priNode)))
+				pri, err := parseutil.ParseIntStrict(l.text(priNode))
+				if err != nil {
+					l.errs = append(l.errs, fmt.Errorf("rule %s priority: %w", rule.Name, err))
+				} else {
+					rule.Priority = int32(pri)
+				}
 			}
 		case "tag_clause":
 			if valueNode := child.ChildByFieldName("value", l.lang); valueNode != nil {
@@ -833,9 +838,14 @@ func (l *lowerer) lowerFlagSplit(n *gotreesitter.Node) *FlagSplit {
 		if variantNode == nil || weightNode == nil {
 			continue
 		}
+		w, err := parseutil.ParseIntStrict(l.text(weightNode))
+		if err != nil || w < 0 || w > 65535 {
+			l.errs = append(l.errs, fmt.Errorf("split weight %q must be a non-negative integer <= 65535", l.text(weightNode)))
+			continue
+		}
 		split.Weights = append(split.Weights, FlagSplitWeight{
 			Variant: parseutil.StripQuotes(l.text(variantNode)),
-			Weight:  uint16(parseutil.ParseInt(l.text(weightNode))),
+			Weight:  uint16(w),
 			Span:    spanForNode(child),
 		})
 	}
@@ -913,7 +923,11 @@ func (l *lowerer) lowerExpertRule(n *gotreesitter.Node) (ExpertRule, error) {
 			}
 		case "expert_rule_priority":
 			if priNode := child.ChildByFieldName("priority", l.lang); priNode != nil {
-				rule.Priority = int32(parseutil.ParseInt(l.text(priNode)))
+				pri, err := parseutil.ParseIntStrict(l.text(priNode))
+				if err != nil {
+					return ExpertRule{}, fmt.Errorf("expert rule %s priority: %w", rule.Name, err)
+				}
+				rule.Priority = int32(pri)
 			}
 		case "per_fact":
 			rule.PerFact = true
@@ -1052,7 +1066,12 @@ func (l *lowerer) lowerWhenTemporal(n *gotreesitter.Node) (*Duration, *Duration,
 			}
 		case "expert_when_stable_for":
 			if cyclesNode := child.ChildByFieldName("cycles", l.lang); cyclesNode != nil {
-				return nil, nil, parseutil.ParseInt(l.text(cyclesNode)), true
+				cycles, err := parseutil.ParseIntStrict(l.text(cyclesNode))
+				if err != nil || cycles < 0 {
+					l.errs = append(l.errs, fmt.Errorf("stable_for cycles: invalid integer %q", l.text(cyclesNode)))
+					return nil, nil, 0, false
+				}
+				return nil, nil, cycles, true
 			}
 		}
 	}

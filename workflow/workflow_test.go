@@ -304,3 +304,12 @@ expert rule EmitSeen priority 10 per_fact {
 		t.Fatalf("env = %#v, want prod", got)
 	}
 }
+
+func TestCloneAnyValueHandlesCyclicPointersAndMaps(t *testing.T) {
+	cyclicMap := map[string]any{}
+	cyclicMap["self"] = cyclicMap
+	cloned := cloneAnyValue(cyclicMap).(map[string]any)
+	if cloned == nil || cloned["self"] == nil {
+		t.Fatalf("expected cloned cyclic map, got %#v", cloned)
+	}
+}

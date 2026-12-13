@@ -42,6 +42,7 @@ func FromGoSource(src []byte, typeName string) (*ir.InputSchema, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse go: %w", err)
 	}
+	defer tree.Release()
 	w := &goWalker{src: src, lang: lang, structs: map[string]*gotreesitter.Node{}}
 	w.index(tree.RootNode())
 
@@ -170,12 +171,23 @@ func insertField(fields []ir.SchemaField, segs []string, leaf ir.SchemaField) []
 // fieldType maps a Go type node to an Arbiter field type. The third return is
 // whether the field is optional (a pointer type).
 func (w *goWalker) fieldType(n *gotreesitter.Node, seen map[string]bool) (ir.FieldType, []ir.SchemaField, bool) {
+	if n == nil {
+		return ir.FieldType{Base: "object", Open: true}, nil, false
+	}
 	switch n.Type(w.lang) {
 	case "pointer_type":
-		ft, children, _ := w.fieldType(lastNamedChild(n), seen)
+		elemNode := lastNamedChild(n)
+		if elemNode == nil {
+			return ir.FieldType{Base: "object", Open: true}, nil, true
+		}
+		ft, children, _ := w.fieldType(elemNode, seen)
 		return ft, children, true
 	case "slice_type", "array_type":
 		elemNode := lastNamedChild(n)
+		if elemNode == nil {
+			elem := ir.FieldType{Base: "object", Open: true}
+			return ir.FieldType{Base: "list", Element: &elem}, nil, false
+		}
 		if name := w.text(elemNode); name == "byte" || name == "uint8" {
 			return ir.FieldType{Base: "string"}, nil, false // []byte
 		}

@@ -96,6 +96,7 @@ func loadTerraformHCL(path string) ([]Fact, error) {
 	if err != nil {
 		return nil, fmt.Errorf("terraform hcl parse: %w", err)
 	}
+	defer tree.Release()
 	root := tree.RootNode()
 	if root == nil {
 		return nil, fmt.Errorf("terraform hcl: empty parse tree for %q", path)

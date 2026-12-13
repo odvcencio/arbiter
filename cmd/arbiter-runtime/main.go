@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -165,6 +166,9 @@ func newRuntime(bundlePath string, config runtimeConfig, logger *slog.Logger) (*
 	if logger == nil {
 		logger = observability.NewLogger(observability.ParseLevel("info"))
 	}
+	if config.pollInterval <= 0 {
+		return nil, fmt.Errorf("poll interval must be greater than zero, got %s", config.pollInterval)
+	}
 	if config.sourceParallelism <= 0 {
 		config.sourceParallelism = 1
 	}
@@ -211,6 +215,7 @@ func newRuntime(bundlePath string, config runtimeConfig, logger *slog.Logger) (*
 		SinkCapabilities:         defaultOutcomeCapabilitySpecs(),
 		WorkerHandlers:           defaultWorkerHandlers(),
 		WorkerCapabilities:       defaultWorkerCapabilitySpecs(),
+		CheckpointDir:            config.checkpointDir,
 		DeliveryLog:              config.deliveryLog,
 		MaxConcurrentSourceLoads: config.sourceParallelism,
 		MaxConcurrentDeliveries:  config.deliveryParallelism,
@@ -332,7 +337,13 @@ func (rt *runtime) run(ctx context.Context) error {
 	}
 
 	// Start health server.
-	srv := &http.Server{Addr: rt.config.statusAddr, Handler: rt.statusMux()}
+	srv := &http.Server{
+		Addr:              rt.config.statusAddr,
+		Handler:           rt.statusMux(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
 	go func() {
 		rt.logger.Info("status server listening", "addr", rt.config.statusAddr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -352,7 +363,18 @@ func (rt *runtime) run(ctx context.Context) error {
 			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer shutdownCancel()
 			if grpcSrv != nil {
-				grpcSrv.GracefulStop()
+				stopped := make(chan struct{})
+				go func() {
+					grpcSrv.GracefulStop()
+					close(stopped)
+				}()
+				timer := time.NewTimer(5 * time.Second)
+				select {
+				case <-stopped:
+					timer.Stop()
+				case <-timer.C:
+					grpcSrv.Stop()
+				}
 			}
 			_ = srv.Shutdown(shutdownCtx)
 			drained, retried, err := rt.runner.Drain(shutdownCtx)
@@ -566,6 +588,10 @@ func defaultWorkerCapabilitySpecs() map[arbiter.ArbiterHandlerKind]workflow.Hand
 	}
 }
 
+var webhookHTTPClient = &http.Client{Timeout: 15 * time.Second}
+
+const maxWebhookResponseBytes int64 = 1 << 20
+
 // --- Webhook Handler ---
 
 func deliverWebhook(ctx context.Context, d workflow.Delivery) error {
@@ -578,11 +604,12 @@ func deliverWebhook(ctx context.Context, d workflow.Delivery) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := webhookHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("webhook %s: HTTP %d", d.Handler.Target, resp.StatusCode)
 	}
@@ -592,7 +619,10 @@ func deliverWebhook(ctx context.Context, d workflow.Delivery) error {
 // --- Exec Handler ---
 
 func deliverExec(ctx context.Context, d workflow.Delivery) error {
-	payload, _ := json.Marshal(d)
+	payload, err := json.Marshal(d)
+	if err != nil {
+		return fmt.Errorf("exec marshal delivery: %w", err)
+	}
 	return runExecCommand(ctx, d.Handler.Target, payload)
 }
 
@@ -604,7 +634,10 @@ func executeWorkerExec(ctx context.Context, inv workflow.WorkerInvocation) (work
 	)
 	defer span.End()
 
-	payload, _ := json.Marshal(inv.Delivery)
+	payload, err := json.Marshal(inv.Delivery)
+	if err != nil {
+		return workflow.WorkerExecution{}, fmt.Errorf("worker %s: marshal invocation: %w", inv.Worker.Name, err)
+	}
 	output, err := runExecCommandOutput(ctx, inv.Worker.Target, payload)
 	if err != nil {
 		return workflow.WorkerExecution{}, err
@@ -624,22 +657,32 @@ func executeWorkerWebhook(ctx context.Context, inv workflow.WorkerInvocation) (w
 	)
 	defer span.End()
 
-	payload, _ := json.Marshal(inv.Delivery)
+	payload, err := json.Marshal(inv.Delivery)
+	if err != nil {
+		return workflow.WorkerExecution{}, fmt.Errorf("worker %s: marshal invocation: %w", inv.Worker.Name, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, "POST", inv.Worker.Target, jsonReader(payload))
 	if err != nil {
 		return workflow.WorkerExecution{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := webhookHTTPClient.Do(req)
 	if err != nil {
 		return workflow.WorkerExecution{}, err
 	}
 	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxWebhookResponseBytes+1))
+	if err != nil {
+		return workflow.WorkerExecution{}, fmt.Errorf("worker webhook %s read: %w", inv.Worker.Target, err)
+	}
+	if int64(len(body)) > maxWebhookResponseBytes {
+		return workflow.WorkerExecution{}, fmt.Errorf("worker webhook %s: response exceeds %d byte limit", inv.Worker.Target, maxWebhookResponseBytes)
+	}
 	if resp.StatusCode >= 400 {
 		return workflow.WorkerExecution{}, fmt.Errorf("worker webhook %s: HTTP %d", inv.Worker.Target, resp.StatusCode)
 	}
 	var result workflow.WorkerExecution
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.Unmarshal(body, &result); err != nil {
 		return workflow.WorkerExecution{}, fmt.Errorf("worker %s: invalid response: %w", inv.Worker.Name, err)
 	}
 	return result, nil

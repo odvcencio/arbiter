@@ -74,7 +74,7 @@ func (rs *CompiledRuleset) RuleMatchesTags(rule RuleHeader, tags []string) bool 
 	if len(tags) == 0 {
 		return true
 	}
-	if rs == nil || rule.TagLen == 0 {
+	if rs == nil || rs.Constants == nil || rule.TagLen == 0 {
 		return false
 	}
 	start := int(rule.TagOff)
@@ -84,9 +84,6 @@ func (rs *CompiledRuleset) RuleMatchesTags(rule RuleHeader, tags []string) bool 
 	}
 	if end > len(rs.Tags) {
 		end = len(rs.Tags)
-	}
-	if end-start < len(tags) {
-		return false
 	}
 	// Every requested tag must be one of the rule's tags. Both lists are
 	// short, so a nested scan beats building a set (the old code allocated a

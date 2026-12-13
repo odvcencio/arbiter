@@ -5,6 +5,7 @@ package factsource
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -61,9 +62,8 @@ func RegisterSaver(scheme string, saver Saver) {
 // Checks URI schemes first (postgres://, http://, s3://), then file extension.
 func Load(path string) ([]Fact, error) {
 	mu.RLock()
-	defer mu.RUnlock()
-
-	loader, key, err := resolveLoader(path)
+	loader, key, err := resolveLoaderLocked(path)
+	mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}
@@ -89,9 +89,8 @@ func Schemes() []string {
 // stores may expose more specific behavior through URI options.
 func Save(path string, facts []Fact) error {
 	mu.RLock()
-	defer mu.RUnlock()
-
-	saver, key, err := resolveSaver(path)
+	saver, key, err := resolveSaverLocked(path)
+	mu.RUnlock()
 	if err != nil {
 		return err
 	}
@@ -112,10 +111,22 @@ func WritableSchemes() []string {
 	return out
 }
 
-func resolveLoader(path string) (Loader, string, error) {
-	for scheme, loader := range loaders {
-		if strings.Contains(scheme, "://") && strings.HasPrefix(path, scheme) {
-			return loader, scheme, nil
+func resolveLoaderLocked(path string) (Loader, string, error) {
+	schemes := make([]string, 0, len(loaders))
+	for scheme := range loaders {
+		if strings.Contains(scheme, "://") {
+			schemes = append(schemes, scheme)
+		}
+	}
+	sort.Slice(schemes, func(i, j int) bool {
+		if len(schemes[i]) != len(schemes[j]) {
+			return len(schemes[i]) > len(schemes[j])
+		}
+		return schemes[i] < schemes[j]
+	})
+	for _, scheme := range schemes {
+		if strings.HasPrefix(path, scheme) {
+			return loaders[scheme], scheme, nil
 		}
 	}
 	ext := fileExt(path)
@@ -125,10 +136,22 @@ func resolveLoader(path string) (Loader, string, error) {
 	return loaders[ext], ext, nil
 }
 
-func resolveSaver(path string) (Saver, string, error) {
-	for scheme, saver := range savers {
-		if strings.Contains(scheme, "://") && strings.HasPrefix(path, scheme) {
-			return saver, scheme, nil
+func resolveSaverLocked(path string) (Saver, string, error) {
+	schemes := make([]string, 0, len(savers))
+	for scheme := range savers {
+		if strings.Contains(scheme, "://") {
+			schemes = append(schemes, scheme)
+		}
+	}
+	sort.Slice(schemes, func(i, j int) bool {
+		if len(schemes[i]) != len(schemes[j]) {
+			return len(schemes[i]) > len(schemes[j])
+		}
+		return schemes[i] < schemes[j]
+	})
+	for _, scheme := range schemes {
+		if strings.HasPrefix(path, scheme) {
+			return savers[scheme], scheme, nil
 		}
 	}
 	ext := fileExt(path)

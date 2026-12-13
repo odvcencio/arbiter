@@ -349,6 +349,7 @@ async function loadWasmModule(source: string | URL | Uint8Array | ArrayBuffer): 
 export class ArbiterRuntime {
   private readonly bridge: GlobalWasmBridge;
   private readonly host: WasmHost;
+  private defaultPolicySource: string | null = null;
   private workflowSource: string | null = null;
 
   private constructor(host: WasmHost, bridge: GlobalWasmBridge) {
@@ -381,7 +382,11 @@ export class ArbiterRuntime {
   }
 
   compile(source: string, name?: string): PolicyInfo {
-    return assertOk(this.bridge.arbiterCompile!(source, name));
+    const info = assertOk(this.bridge.arbiterCompile!(source, name));
+    if (!name || name === "default") {
+      this.defaultPolicySource = source;
+    }
+    return info;
   }
 
   /**
@@ -390,14 +395,21 @@ export class ArbiterRuntime {
    * Also reloads any compiled continuous workflow when `name` is omitted/"default" and arbiter blocks exist.
    */
   reload(source: string, name?: string): PolicyInfo {
+    const prevSource = this.defaultPolicySource;
     const info = assertOk(this.bridge.arbiterReload!(source, name));
     const isDefault = !name || name === "default";
     if (isDefault && (this.workflowSource !== null || /\barbiter\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/.test(source))) {
       const wfRes = this.bridge.arbiterReloadWorkflow!(source);
       if (wfRes.error) {
+        if (prevSource !== null) {
+          this.bridge.arbiterReload!(prevSource, name);
+        }
         throw new Error(wfRes.error);
       }
       this.workflowSource = source;
+    }
+    if (isDefault) {
+      this.defaultPolicySource = source;
     }
     return info;
   }

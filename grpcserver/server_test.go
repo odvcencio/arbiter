@@ -2,6 +2,7 @@ package grpcserver
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -1077,4 +1079,112 @@ func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
 		t.Fatalf("NewStruct: %v", err)
 	}
 	return s
+}
+
+func TestServerExpertSessionsEnforceCallerOwnership(t *testing.T) {
+	client, cleanup := newTestClient(t)
+	defer cleanup()
+
+	ctxOwner := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer owner-token"))
+	ctxOther := metadata.NewOutgoingContext(context.Background(), metadata.Pairs("authorization", "Bearer other-token"))
+
+	pub, err := client.PublishBundle(ctxOwner, &arbiterv1.PublishBundleRequest{
+		Name:   "checkout",
+		Source: []byte(testSource),
+	})
+	if err != nil {
+		t.Fatalf("PublishBundle: %v", err)
+	}
+
+	start, err := client.StartSession(ctxOwner, &arbiterv1.StartSessionRequest{
+		BundleId: pub.BundleId,
+		Envelope: mustStruct(t, map[string]any{
+			"user": map[string]any{"id": "u1", "risk_score": 0.95},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+
+	factStruct := mustStruct(t, map[string]any{"id": "f1"})
+	if _, err := client.RunSession(ctxOther, &arbiterv1.RunSessionRequest{SessionId: start.SessionId}); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant RunSession code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.AssertFacts(ctxOther, &arbiterv1.AssertFactsRequest{
+		SessionId: start.SessionId,
+		Facts:     []*arbiterv1.ExpertFact{{Type: "RiskFlag", Key: "k1", Fields: factStruct}},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant AssertFacts code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.RetractFacts(ctxOther, &arbiterv1.RetractFactsRequest{
+		SessionId: start.SessionId,
+		Facts:     []*arbiterv1.FactRef{{Type: "RiskFlag", Key: "k1"}},
+	}); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant RetractFacts code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.GetSessionArbitrace(ctxOther, &arbiterv1.GetSessionArbitraceRequest{SessionId: start.SessionId}); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant GetSessionArbitrace code = %v, want NotFound", status.Code(err))
+	}
+	if _, err := client.CloseSession(ctxOther, &arbiterv1.CloseSessionRequest{SessionId: start.SessionId}); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant CloseSession code = %v, want NotFound", status.Code(err))
+	}
+
+	if _, err := client.CloseSession(ctxOwner, &arbiterv1.CloseSessionRequest{SessionId: start.SessionId}); err != nil {
+		t.Fatalf("owner CloseSession: %v", err)
+	}
+}
+
+type blockingBundleWatchStream struct {
+	grpc.ServerStream
+	ctx          context.Context
+	snapshotSent chan struct{}
+	unblock      chan struct{}
+	sentCount    int
+}
+
+func (s *blockingBundleWatchStream) Context() context.Context { return s.ctx }
+
+func (s *blockingBundleWatchStream) Send(ev *arbiterv1.BundleEvent) error {
+	s.sentCount++
+	if s.sentCount == 1 {
+		close(s.snapshotSent)
+		return nil
+	}
+	<-s.unblock
+	return nil
+}
+
+func TestServerWatchSubscriberOverflowReturnsAborted(t *testing.T) {
+	reg := NewRegistry()
+	srv := NewServer(reg, overrides.NewStore(), audit.NopSink{})
+	if _, err := reg.Publish("overflow-bundle", []byte(`rule RInit { when { user.id != "" } then Allow { ok: true } }`)); err != nil {
+		t.Fatalf("Publish init: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream := &blockingBundleWatchStream{
+		ctx:          ctx,
+		snapshotSent: make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.WatchBundles(&arbiterv1.WatchBundlesRequest{Names: []string{"overflow-bundle"}}, stream)
+	}()
+
+	<-stream.snapshotSent
+	// Publish > 32 mutations while the stream consumer is blocked in Send().
+	for i := 0; i < 40; i++ {
+		if _, err := reg.Publish("overflow-bundle", []byte(fmt.Sprintf(`rule R%d { when { user.id != "" } then Allow { ok: true } }`, i))); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	close(stream.unblock)
+
+	err := <-errCh
+	if status.Code(err) != codes.Aborted {
+		t.Fatalf("WatchBundles overflow error = %v (code %v), want Aborted", err, status.Code(err))
+	}
 }

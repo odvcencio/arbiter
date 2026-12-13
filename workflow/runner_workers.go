@@ -26,12 +26,37 @@ func (r *Runner) applyWorkerExecution(arbiterName string, worker arbiter.WorkerD
 	state.LastAttemptAt = now
 	state.LastSuccessAt = now
 	state.NextRetryAt = time.Time{}
-	state.FactCount = len(facts)
-	state.lastFacts = cloneExpertFacts(facts)
+	merged := mergeWorkerFacts(state.lastFacts, facts)
+	state.FactCount = len(merged)
+	state.lastFacts = cloneExpertFacts(merged)
 	r.mu.Unlock()
 	r.workflowMu.Lock()
 	defer r.workflowMu.Unlock()
-	return r.workflow.setRuntimeSourceFacts(workerSourceTarget(worker.Name), facts)
+	return r.workflow.setRuntimeSourceFacts(workerSourceTarget(worker.Name), merged)
+}
+
+func mergeWorkerFacts(existing, incoming []expert.Fact) []expert.Fact {
+	if len(existing) == 0 {
+		return incoming
+	}
+	if len(incoming) == 0 {
+		return existing
+	}
+	out := cloneExpertFacts(existing)
+	indexByKey := make(map[string]int, len(out))
+	for i, f := range out {
+		indexByKey[f.Type+"\x00"+f.Key] = i
+	}
+	for _, f := range incoming {
+		k := f.Type + "\x00" + f.Key
+		if idx, ok := indexByKey[k]; ok {
+			out[idx] = cloneExpertFact(f)
+			continue
+		}
+		indexByKey[k] = len(out)
+		out = append(out, cloneExpertFact(f))
+	}
+	return out
 }
 
 func (r *Runner) markWorkerSourceFailure(workerName string, now time.Time, err error) {

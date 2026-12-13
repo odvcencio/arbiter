@@ -23,6 +23,19 @@ jobs:
           go mod tidy -diff
           go mod verify
           go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+      - name: Check SDK versions
+        run: ./scripts/check-sdk-versions.sh "${GITHUB_REF_NAME}"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Python SDK and test dependencies
+        run: python -m pip install ./sdks/python pytest
+      - name: Run Python SDK unit tests
+        run: PYTHONPATH=sdks/python/src pytest sdks/python/tests -v
+      - name: Install protoc for Rust
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      - name: Run Rust SDK unit tests
+        run: cargo test --manifest-path sdks/rust/Cargo.toml
       - uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"

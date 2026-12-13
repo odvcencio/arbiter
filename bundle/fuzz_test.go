@@ -5,6 +5,7 @@ import (
 
 	arbiter "m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/bundle"
+	"m31labs.dev/arbiter/vm"
 )
 
 // FuzzBundleUnmarshal fuzzes the bundle binary decoder directly. Unlike
@@ -56,7 +57,13 @@ rule StandardShipping {
 	f.Add([]byte{0x00, 0x01, 0x02, 0x03})
 
 	f.Fuzz(func(t *testing.T, data []byte) {
-		// Must not panic on any input, valid or corrupted.
-		bundle.Unmarshal(data)
+		// Must not panic on any input, valid or corrupted, including VM eval.
+		rs, err := bundle.Unmarshal(data)
+		if err != nil || rs == nil || rs.Constants == nil {
+			return
+		}
+		sp := vm.NewStringPool(rs.Constants.Strings())
+		ev := vm.NewEvaluator(rs, sp)
+		_, _ = ev.EvalIntoMatched(vm.DataFromMap(map[string]any{"order": map[string]any{"total": 50.0}}, sp), nil)
 	})
 }

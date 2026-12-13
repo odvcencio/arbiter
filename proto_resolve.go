@@ -26,14 +26,13 @@ func resolveInputRef(program *ir.Program, baseDir string) error {
 		return fmt.Errorf("input from %s: a name is required", ref.Kind)
 	}
 
-	path := ref.Path
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(baseDir, path)
+	path, err := resolveContainedPath(baseDir, ref.Path, ref.Kind)
+	if err != nil {
+		return err
 	}
 
 	var (
 		schema *ir.InputSchema
-		err    error
 	)
 	switch ref.Kind {
 	case "go":
@@ -56,4 +55,34 @@ func resolveInputRef(program *ir.Program, baseDir string) error {
 		return fmt.Errorf("input from %s %q: %w", ref.Kind, ref.Path, err)
 	}
 	return mergeInjectedInputSchema(program, schema)
+}
+
+func resolveContainedPath(baseDir, relPath, kind string) (string, error) {
+	if strings.TrimSpace(baseDir) == "" {
+		return "", fmt.Errorf("input from %s requires compiling from a file with a base directory", kind)
+	}
+	if filepath.IsAbs(relPath) {
+		return "", fmt.Errorf("input from %s %q: absolute paths are not allowed", kind, relPath)
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("input from %s %q: resolve base dir: %w", kind, relPath, err)
+	}
+	absBase = filepath.Clean(absBase)
+	absPath := filepath.Clean(filepath.Join(absBase, relPath))
+	if err := checkWithinRoot(absBase, absPath); err != nil {
+		return "", fmt.Errorf("input from %s %q: %w", kind, relPath, err)
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		if realPath, err := filepath.EvalSymlinks(absPath); err == nil {
+			if err := checkWithinRoot(realBase, realPath); err != nil {
+				return "", fmt.Errorf("input from %s %q: %w", kind, relPath, err)
+			}
+		} else if realParent, err := filepath.EvalSymlinks(filepath.Dir(absPath)); err == nil {
+			if err := checkWithinRoot(realBase, realParent); err != nil {
+				return "", fmt.Errorf("input from %s %q: %w", kind, relPath, err)
+			}
+		}
+	}
+	return absPath, nil
 }

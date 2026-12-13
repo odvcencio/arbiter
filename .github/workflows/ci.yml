@@ -63,6 +63,18 @@ jobs:
       - name: Check grammar
         run: go run ./cmd/arbiter check testdata/fraud.arb
 
+  race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test with race detector
+        run: go test -race ./grpcserver/... ./workflow/... ./dataplane/... ./expert/... ./overrides/... ./capability/... ./audit/... ./authz/... ./bundle/... ./vm/... ./decimal/... ./format/... ./cmd/arbiter-runtime/... -count=1 -short -timeout=180s
+
   # Runs each fuzz target for a bounded time. A failure means the fuzzer
   # found a genuine input that panics or misbehaves — that is a real bug in
   # this repo (not an external-dependency drift, unlike gotreesitter-latest
@@ -88,6 +100,15 @@ jobs:
       - name: Fuzz bundle Unmarshal
         run: go test ./bundle -run '^$' -fuzz '^FuzzBundleUnmarshal$' -fuzztime=60s -timeout=120s
 
+      - name: Fuzz Format Idempotent
+        run: go test ./format -run '^$' -fuzz '^FuzzFormatIdempotent$' -fuzztime=30s -timeout=90s
+
+      - name: Fuzz Decimal Parse and Ops
+        run: go test ./decimal -run '^$' -fuzz '^FuzzDecimalParseAndOps$' -fuzztime=30s -timeout=90s
+
+      - name: Fuzz Expert Program Unmarshal
+        run: go test ./expert/engine -run '^$' -fuzz '^FuzzUnmarshalProgram$' -fuzztime=30s -timeout=90s
+
       - name: Upload fuzz failure corpus
         if: failure()
         uses: actions/upload-artifact@v4
@@ -96,6 +117,9 @@ jobs:
           path: |
             testdata/fuzz/
             bundle/testdata/fuzz/
+            format/testdata/fuzz/
+            decimal/testdata/fuzz/
+            expert/engine/testdata/fuzz/
           if-no-files-found: ignore
 
   # Advisory: probes the latest gotreesitter release against this repo's own
@@ -150,6 +174,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Exercise all SDKs against the Go server
         run: sdks/smoke.sh
+      - name: Run TypeScript runtime tests
+        run: node --test sdks/ts/runtime_test.ts
+      - name: Run Rust SDK unit tests
+        run: cargo test --manifest-path sdks/rust/Cargo.toml
 
   container:
     runs-on: ubuntu-latest

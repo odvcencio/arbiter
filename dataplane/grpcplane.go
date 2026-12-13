@@ -7,6 +7,7 @@ import (
 
 	arbiterv1 "m31labs.dev/arbiter/api/arbiter/v1"
 	"m31labs.dev/arbiter/overrides"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // GRPCControlPlane adapts the Arbiter gRPC control plane to the local agent contract.
@@ -43,14 +44,16 @@ func (g *GRPCControlPlane) WatchBundles(ctx context.Context, req WatchRequest) (
 	if req.Name != "" {
 		names = append(names, req.Name)
 	}
-	stream, err := g.client.WatchBundles(ctx, &arbiterv1.WatchBundlesRequest{
+	streamCtx, cancel := context.WithCancel(ctx)
+	stream, err := g.client.WatchBundles(streamCtx, &arbiterv1.WatchBundlesRequest{
 		Names:      names,
 		ActiveOnly: req.ActiveOnly,
 	})
 	if err != nil {
+		cancel()
 		return nil, err
 	}
-	return &grpcBundleStream{stream: stream}, nil
+	return &grpcBundleStream{stream: stream, cancel: cancel}, nil
 }
 
 // GetOverrides fetches the current override snapshot for one bundle.
@@ -76,24 +79,29 @@ func (g *GRPCControlPlane) WatchOverrides(ctx context.Context, locator OverrideL
 	if locator.BundleID == "" {
 		return nil, errors.New("override watch requires bundle id")
 	}
-	stream, err := g.client.WatchOverrides(ctx, &arbiterv1.WatchOverridesRequest{
+	streamCtx, cancel := context.WithCancel(ctx)
+	stream, err := g.client.WatchOverrides(streamCtx, &arbiterv1.WatchOverridesRequest{
 		BundleId: locator.BundleID,
 	})
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	return &grpcOverrideStream{
 		stream:   stream,
+		cancel:   cancel,
 		bundleID: locator.BundleID,
 	}, nil
 }
 
 type grpcBundleStream struct {
 	stream arbiterv1.ArbiterService_WatchBundlesClient
+	cancel context.CancelFunc
 }
 
 type grpcOverrideStream struct {
 	stream   arbiterv1.ArbiterService_WatchOverridesClient
+	cancel   context.CancelFunc
 	bundleID string
 	current  overrides.Snapshot
 }
@@ -113,6 +121,9 @@ func (s *grpcBundleStream) Recv() (*BundleEvent, error) {
 }
 
 func (s *grpcBundleStream) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	return s.stream.CloseSend()
 }
 
@@ -139,6 +150,9 @@ func (s *grpcOverrideStream) Recv() (*OverrideEvent, error) {
 }
 
 func (s *grpcOverrideStream) Close() error {
+	if s.cancel != nil {
+		s.cancel()
+	}
 	return s.stream.CloseSend()
 }
 
@@ -520,8 +534,8 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func protoTime(ts interface{ AsTime() time.Time }) time.Time {
-	if ts == nil {
+func protoTime(ts *timestamppb.Timestamp) time.Time {
+	if ts == nil || !ts.IsValid() {
 		return time.Time{}
 	}
 	return ts.AsTime()

@@ -35,8 +35,9 @@ func main() {
 }
 
 type server struct {
-	mu    sync.Mutex
-	files map[string]*fileState
+	mu      sync.Mutex
+	files   map[string]*fileState
+	rootURI string
 }
 
 type fileState struct {
@@ -117,6 +118,10 @@ func (s *server) handle(msg rpcMessage) []rpcMessage {
 		return []rpcMessage{s.handleRename(msg)}
 	case "textDocument/documentSymbol":
 		return []rpcMessage{s.handleDocumentSymbol(msg)}
+	case "workspace/symbol":
+		return []rpcMessage{s.handleWorkspaceSymbol(msg)}
+	case "textDocument/inlayHint":
+		return []rpcMessage{s.handleInlayHint(msg)}
 	case "textDocument/formatting":
 		return []rpcMessage{s.handleFormatting(msg)}
 	case "textDocument/codeAction":
@@ -138,6 +143,27 @@ func (s *server) handle(msg rpcMessage) []rpcMessage {
 // --- Initialize ---
 
 func (s *server) handleInitialize(msg rpcMessage) rpcMessage {
+	var params struct {
+		RootURI          string `json:"rootUri"`
+		RootPath         string `json:"rootPath"`
+		WorkspaceFolders []struct {
+			URI string `json:"uri"`
+		} `json:"workspaceFolders"`
+	}
+	if len(msg.Params) > 0 {
+		_ = json.Unmarshal(msg.Params, &params)
+	}
+	rootURI := params.RootURI
+	if rootURI == "" && len(params.WorkspaceFolders) > 0 {
+		rootURI = params.WorkspaceFolders[0].URI
+	}
+	if rootURI == "" && params.RootPath != "" {
+		rootURI = pathToFileURI(params.RootPath)
+	}
+	s.mu.Lock()
+	s.rootURI = rootURI
+	s.mu.Unlock()
+
 	return rpcMessage{
 		JSONRPC: "2.0",
 		ID:      msg.ID,
@@ -154,6 +180,8 @@ func (s *server) handleInitialize(msg rpcMessage) rpcMessage {
 				"referencesProvider":         true,
 				"renameProvider":             true,
 				"documentSymbolProvider":     true,
+				"workspaceSymbolProvider":    true,
+				"inlayHintProvider":          true,
 				"documentFormattingProvider": true,
 				"codeActionProvider":         true,
 				"semanticTokensProvider": map[string]any{
@@ -1076,42 +1104,42 @@ func hoverKillSwitch(state ir.KillSwitchState) string {
 
 // --- Definition ---
 
+func (s *server) snapshotDocumentContext(uri string) (string, string, map[string]*fileState, bool) {
+	s.mu.Lock()
+	files := snapshotFiles(s.files)
+	rootURI := s.rootURI
+	f := files[uri]
+	s.mu.Unlock()
+
+	if f != nil {
+		return f.content, rootURI, files, true
+	}
+	if path, ok := uriToPath(uri); ok {
+		if b, err := os.ReadFile(path); err == nil {
+			return string(b), rootURI, files, true
+		}
+	}
+	return "", rootURI, files, false
+}
+
 func (s *server) handleDefinition(msg rpcMessage) rpcMessage {
 	var params textDocumentPositionParams
 	json.Unmarshal(msg.Params, &params)
 
-	s.mu.Lock()
-	f, ok := s.files[params.TextDocument.URI]
+	content, rootURI, files, ok := s.snapshotDocumentContext(params.TextDocument.URI)
 	if !ok {
-		s.mu.Unlock()
-		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
-	}
-	content := f.content
-	s.mu.Unlock()
-
-	word := wordAtPosition(content, params.Position.Line, params.Position.Character)
-	if word == "" {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
 	}
 
-	span := findDefinition([]byte(content), word)
-	if span == nil {
-		span = findTextDefinitionSpan(content, word)
-	}
-	if span == nil {
+	loc := computeDefinition(params.TextDocument.URI, content, params.Position.Line, params.Position.Character, rootURI, files)
+	if loc == nil {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
 	}
 
 	return rpcMessage{
 		JSONRPC: "2.0",
 		ID:      msg.ID,
-		Result: map[string]any{
-			"uri": params.TextDocument.URI,
-			"range": map[string]any{
-				"start": map[string]any{"line": span.StartRow, "character": span.StartCol},
-				"end":   map[string]any{"line": span.EndRow, "character": span.EndCol},
-			},
-		},
+		Result:  loc,
 	}
 }
 
@@ -1121,31 +1149,12 @@ func (s *server) handleReferences(msg rpcMessage) rpcMessage {
 	var params textDocumentPositionParams
 	json.Unmarshal(msg.Params, &params)
 
-	s.mu.Lock()
-	f, ok := s.files[params.TextDocument.URI]
+	content, rootURI, files, ok := s.snapshotDocumentContext(params.TextDocument.URI)
 	if !ok {
-		s.mu.Unlock()
-		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: []any{}}
-	}
-	content := f.content
-	s.mu.Unlock()
-
-	word := wordAtPosition(content, params.Position.Line, params.Position.Character)
-	if word == "" {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: []any{}}
 	}
 
-	refs := findReferences([]byte(content), word)
-	locations := make([]map[string]any, 0, len(refs))
-	for _, ref := range refs {
-		locations = append(locations, map[string]any{
-			"uri": params.TextDocument.URI,
-			"range": map[string]any{
-				"start": map[string]any{"line": ref.StartRow, "character": ref.StartCol},
-				"end":   map[string]any{"line": ref.EndRow, "character": ref.EndCol},
-			},
-		})
-	}
+	locations := computeReferences(params.TextDocument.URI, content, params.Position.Line, params.Position.Character, rootURI, files)
 	return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: locations}
 }
 
@@ -1164,64 +1173,20 @@ func (s *server) handleRename(msg rpcMessage) rpcMessage {
 	}
 	json.Unmarshal(msg.Params, &params)
 
-	s.mu.Lock()
-	f, ok := s.files[params.TextDocument.URI]
+	content, rootURI, files, ok := s.snapshotDocumentContext(params.TextDocument.URI)
 	if !ok {
-		s.mu.Unlock()
-		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
-	}
-	content := f.content
-	s.mu.Unlock()
-
-	word := wordAtPosition(content, params.Position.Line, params.Position.Character)
-	if word == "" {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
 	}
 
-	// Find all occurrences of the word in the source for text-based rename.
-	lines := strings.Split(content, "\n")
-	var edits []map[string]any
-	for lineIdx, line := range lines {
-		start := 0
-		for {
-			idx := strings.Index(line[start:], word)
-			if idx < 0 {
-				break
-			}
-			pos := start + idx
-			// Check word boundaries.
-			if pos > 0 && isIdentChar(line[pos-1]) {
-				start = pos + len(word)
-				continue
-			}
-			end := pos + len(word)
-			if end < len(line) && isIdentChar(line[end]) {
-				start = end
-				continue
-			}
-			edits = append(edits, map[string]any{
-				"range": map[string]any{
-					"start": map[string]any{"line": lineIdx, "character": pos},
-					"end":   map[string]any{"line": lineIdx, "character": end},
-				},
-				"newText": params.NewName,
-			})
-			start = end
-		}
-	}
-
-	if len(edits) == 0 {
+	edit := computeRename(params.TextDocument.URI, content, params.Position.Line, params.Position.Character, params.NewName, rootURI, files)
+	if edit == nil {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: nil}
 	}
 
 	return rpcMessage{
 		JSONRPC: "2.0",
 		ID:      msg.ID,
-		Result: map[string]any{
-			"changes": map[string]any{
-				params.TextDocument.URI: edits,
-			},
-		},
+		Result:  edit,
 	}
 }
 

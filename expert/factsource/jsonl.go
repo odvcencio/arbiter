@@ -25,6 +25,7 @@ func loadJSONL(path string) ([]Fact, error) {
 
 	var facts []Fact
 	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
 	lineNum := 0
 	for scanner.Scan() {
 		lineNum++
@@ -54,6 +55,9 @@ func loadJSONL(path string) ([]Fact, error) {
 		}
 
 		facts = append(facts, Fact{Type: typ, Key: key, Fields: fields})
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("jsonl scan %s: %w", path, err)
 	}
 
 	return facts, nil

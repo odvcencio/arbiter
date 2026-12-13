@@ -7,6 +7,8 @@ import (
 	"strings"
 )
 
+const maxDecimalScale = 1000
+
 // Value is one exact fixed-point decimal with an optional unit symbol.
 type Value struct {
 	coeff string
@@ -39,11 +41,17 @@ func Parse(text, unit string) (Value, error) {
 		intPart = text[:dot]
 		fracPart = text[dot+1:]
 	}
+	if intPart == "" && fracPart == "" {
+		return Value{}, fmt.Errorf("invalid decimal %q", text)
+	}
 	if intPart == "" {
 		intPart = "0"
 	}
 	if !digitsOnly(intPart) || (fracPart != "" && !digitsOnly(fracPart)) {
 		return Value{}, fmt.Errorf("invalid decimal %q", text)
+	}
+	if len(fracPart) > maxDecimalScale {
+		return Value{}, fmt.Errorf("decimal scale exceeds limit (%d)", maxDecimalScale)
 	}
 
 	scale := int32(len(fracPart))
@@ -108,7 +116,7 @@ func (v Value) MarshalJSON() ([]byte, error) {
 
 // Equal reports whether two decimals represent the same exact value and unit.
 func (v Value) Equal(other Value) bool {
-	return v.unit == other.unit && v.coeff == other.coeff && v.scale == other.scale
+	return v.unit == other.unit && coeffOrZero(v.coeff) == coeffOrZero(other.coeff) && v.scale == other.scale
 }
 
 // Cmp compares two decimals with the same unit.
@@ -161,6 +169,9 @@ func (v Value) Mul(other Value) (Value, error) {
 	}
 	a := mustBig(v.coeff)
 	b := mustBig(other.coeff)
+	if int64(v.scale)+int64(other.scale) > maxDecimalScale {
+		return Value{}, fmt.Errorf("decimal scale exceeds limit (%d)", maxDecimalScale)
+	}
 	product := new(big.Int).Mul(a, b)
 	return normalize(product.String(), v.scale+other.scale, unit)
 }
@@ -168,7 +179,7 @@ func (v Value) Mul(other Value) (Value, error) {
 // Div divides two decimals. Both must share the same unit (result is unitless)
 // or the divisor must be unitless (result keeps the dividend's unit).
 func (v Value) Div(other Value, precision int32) (Value, error) {
-	if other.coeff == "0" {
+	if isZeroCoeff(other.coeff) {
 		return Value{}, fmt.Errorf("division by zero")
 	}
 	unit := v.unit
@@ -182,20 +193,28 @@ func (v Value) Div(other Value, precision int32) (Value, error) {
 	if precision <= 0 {
 		precision = 10
 	}
-	// Scale numerator up for precision, then divide.
+	if precision > maxDecimalScale {
+		return Value{}, fmt.Errorf("decimal precision exceeds limit (%d)", maxDecimalScale)
+	}
+	// Shift numerator by at least precision + max(0, other.scale-v.scale) so
+	// small divisors preserve integer digits instead of scaling after truncation.
+	extra := int64(precision)
+	if other.scale > v.scale {
+		extra += int64(other.scale) - int64(v.scale)
+	}
+	if extra > maxDecimalScale {
+		return Value{}, fmt.Errorf("decimal scale exceeds limit (%d)", maxDecimalScale)
+	}
 	a := mustBig(v.coeff)
 	b := mustBig(other.coeff)
-	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(precision)), nil)
+	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(extra), nil)
 	scaled := new(big.Int).Mul(a, pow)
-	quotient := new(big.Int).Div(scaled, b)
-	totalScale := v.scale - other.scale + precision
-	if totalScale < 0 {
-		// Scale back up if the subtraction went negative.
-		pow2 := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(-totalScale)), nil)
-		quotient.Mul(quotient, pow2)
-		totalScale = 0
+	quotient := new(big.Int).Quo(scaled, b)
+	totalScale := int64(v.scale) - int64(other.scale) + extra
+	if totalScale > maxDecimalScale {
+		return Value{}, fmt.Errorf("decimal scale exceeds limit (%d)", maxDecimalScale)
 	}
-	return normalize(quotient.String(), totalScale, unit)
+	return normalize(quotient.String(), int32(totalScale), unit)
 }
 
 // Mod computes the remainder of dividing two decimals with the same unit.
@@ -203,7 +222,7 @@ func (v Value) Mod(other Value) (Value, error) {
 	if v.unit != other.unit {
 		return Value{}, fmt.Errorf("unit mismatch: %q vs %q", v.unit, other.unit)
 	}
-	if other.coeff == "0" {
+	if isZeroCoeff(other.coeff) {
 		return Value{}, fmt.Errorf("modulo by zero")
 	}
 	left, right := align(v, other)
@@ -265,7 +284,21 @@ func align(left, right Value) (*big.Int, *big.Int) {
 	}
 }
 
+func coeffOrZero(text string) string {
+	if text == "" {
+		return "0"
+	}
+	return text
+}
+
+func isZeroCoeff(text string) bool {
+	return text == "" || text == "0"
+}
+
 func mustBig(text string) *big.Int {
+	if text == "" {
+		return new(big.Int)
+	}
 	bi, ok := new(big.Int).SetString(text, 10)
 	if !ok {
 		panic("invalid decimal coefficient")
@@ -276,6 +309,9 @@ func mustBig(text string) *big.Int {
 func scaleBig(value *big.Int, scale int32) *big.Int {
 	if scale <= 0 {
 		return new(big.Int).Set(value)
+	}
+	if scale > maxDecimalScale {
+		scale = maxDecimalScale
 	}
 	pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 	return new(big.Int).Mul(value, pow)

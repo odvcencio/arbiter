@@ -190,3 +190,41 @@ func TestDefaultHTTPContextHandlesNilURL(t *testing.T) {
 		t.Fatalf("headers = %#v", request["headers"])
 	}
 }
+
+func TestDefaultHTTPContextNormalizesDeterministicallyAndSafeScalars(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/items?flag_num=1&flag_zero=0&bad_nan=NaN&bad_inf=Inf&ok_bool=true", nil)
+	req.Header.Set("X-Foo-Bar", "hyphen")
+	req.Header.Set("X_Foo_Bar", "underscore")
+
+	first, err := DefaultHTTPContext(req)
+	if err != nil {
+		t.Fatalf("DefaultHTTPContext first: %v", err)
+	}
+	firstHdr := first["request"].(map[string]any)["headers"].(map[string]any)["x_foo_bar"]
+	for i := 0; i < 25; i++ {
+		next, err := DefaultHTTPContext(req)
+		if err != nil {
+			t.Fatalf("DefaultHTTPContext repeat %d: %v", i, err)
+		}
+		if got := next["request"].(map[string]any)["headers"].(map[string]any)["x_foo_bar"]; got != firstHdr {
+			t.Fatalf("non-deterministic header collision result: got %#v, want %#v", got, firstHdr)
+		}
+	}
+
+	query := first["request"].(map[string]any)["query"].(map[string]any)
+	if got := query["ok_bool"]; got != true {
+		t.Fatalf("ok_bool = %#v, want true", got)
+	}
+	if got := query["flag_num"]; got != float64(1) {
+		t.Fatalf("flag_num = %#v (%T), want float64(1)", got, got)
+	}
+	if got := query["flag_zero"]; got != float64(0) {
+		t.Fatalf("flag_zero = %#v (%T), want float64(0)", got, got)
+	}
+	if got := query["bad_nan"]; got != "NaN" {
+		t.Fatalf("bad_nan = %#v (%T), want string \"NaN\"", got, got)
+	}
+	if got := query["bad_inf"]; got != "Inf" {
+		t.Fatalf("bad_inf = %#v (%T), want string \"Inf\"", got, got)
+	}
+}

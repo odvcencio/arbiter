@@ -333,3 +333,38 @@ func mustStruct(t *testing.T, m map[string]any) *structpb.Struct {
 	}
 	return s
 }
+
+func TestBindRunnerOptionsIsAtomicOnConflict(t *testing.T) {
+	service := &testCapabilityService{
+		sources: []*arbiterv1.SourceCapability{{
+			Scheme:      "acme",
+			Description: "acme feed",
+		}},
+		sinks: []*arbiterv1.SinkCapability{{
+			Kind:        "discord",
+			Description: "discord sink",
+		}},
+	}
+	client, cleanup := newCapabilityClient(t, service)
+	defer cleanup()
+
+	existingSources := map[string]workflow.SourceCapabilitySpec{}
+	existingHandlers := map[arbiter.ArbiterHandlerKind]workflow.OutcomeHandler{
+		"discord": workflow.OutcomeHandlerFunc(func(context.Context, workflow.Delivery) error { return nil }),
+	}
+	opts := workflow.RunnerOptions{
+		SourceCapabilities: existingSources,
+		Handlers:           existingHandlers,
+	}
+
+	adapter := NewGRPCAdapter(client)
+	if _, _, err := adapter.BindRunnerOptions(context.Background(), opts); err == nil {
+		t.Fatal("expected conflict error when sink kind already registered")
+	}
+	if len(existingSources) != 0 {
+		t.Fatalf("caller SourceCapabilities was mutated on failed bind: %+v", existingSources)
+	}
+	if len(existingHandlers) != 1 {
+		t.Fatalf("caller Handlers was mutated on failed bind: %+v", existingHandlers)
+	}
+}

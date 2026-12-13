@@ -3,6 +3,7 @@ package bundle
 import (
 	"encoding/binary"
 	"encoding/json"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"time"
@@ -78,12 +79,12 @@ func StripMetadata(data []byte) ([]byte, BundleMetadata, error) {
 	}
 
 	jsonLen := binary.LittleEndian.Uint32(data[magicOff-4 : magicOff])
-	needed := int(jsonLen) + metaTrailerOverhead
-	if needed > len(data) {
+	needed := uint64(jsonLen) + uint64(metaTrailerOverhead)
+	if needed > uint64(len(data)) {
 		return nil, meta, errors.New("metadata trailer length exceeds data size")
 	}
 
-	jsonStart := len(data) - needed
+	jsonStart := len(data) - int(needed)
 	if err := json.Unmarshal(data[jsonStart:jsonStart+int(jsonLen)], &meta); err != nil {
 		return nil, meta, fmt.Errorf("unmarshal bundle metadata: %w", err)
 	}
@@ -91,23 +92,36 @@ func StripMetadata(data []byte) ([]byte, BundleMetadata, error) {
 	return data[:jsonStart], meta, nil
 }
 
-// UnmarshalWithMetadata deserializes a bundle that may have optional metadata
-// and/or signature trailers. It strips trailers in reverse order (signature
-// first, then metadata) and returns the compiled ruleset plus any metadata.
-// Bundles without trailers are handled identically to plain Unmarshal.
+// UnmarshalWithMetadata deserializes an unsigned bundle that may carry an
+// optional metadata trailer. Signed bundles ("ARBS" trailer) are rejected;
+// call Verify or VerifyAndUnmarshalWithMetadata instead.
 func UnmarshalWithMetadata(data []byte) (*compiler.CompiledRuleset, BundleMetadata, error) {
-	// Strip signature trailer if present (outermost layer).
-	inner := data
+	var empty BundleMetadata
 	if hasSignatureTrailer(data) {
-		inner = data[:len(data)-signTrailerSize]
+		return nil, empty, errors.New("signed bundle requires Verify before unmarshaling")
 	}
 
 	// Strip metadata trailer if present.
-	body, meta, err := StripMetadata(inner)
+	body, meta, err := StripMetadata(data)
 	if err != nil {
 		return nil, meta, err
 	}
 
+	rs, err := Unmarshal(body)
+	return rs, meta, err
+}
+
+// VerifyAndUnmarshalWithMetadata verifies the signature trailer with pub,
+// strips any metadata trailer, and unmarshals the verified bundle.
+func VerifyAndUnmarshalWithMetadata(data []byte, pub ed25519.PublicKey) (*compiler.CompiledRuleset, BundleMetadata, error) {
+	inner, err := Verify(data, pub)
+	if err != nil {
+		return nil, BundleMetadata{}, err
+	}
+	body, meta, err := StripMetadata(inner)
+	if err != nil {
+		return nil, meta, err
+	}
 	rs, err := Unmarshal(body)
 	return rs, meta, err
 }

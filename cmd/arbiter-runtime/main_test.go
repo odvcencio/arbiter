@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -354,5 +357,45 @@ func TestDialCapabilityRuntimeRejectsConflictingTransportHints(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "plaintext transport") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestNewRuntimeRejectsInvalidPollAndCheckpoint(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "arb.arb")
+	if err := os.WriteFile(bundle, []byte(`
+arbiter a { poll 1s }
+expert rule EmitOnce {
+	when { true }
+	then emit Booted { key: "boot-1" }
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRuntime(bundle, runtimeConfig{pollInterval: 0}, nil); err == nil || !strings.Contains(err.Error(), "poll interval") {
+		t.Fatalf("expected non-positive poll interval error, got %v", err)
+	}
+
+	cpDir := filepath.Join(t.TempDir(), "cp")
+	rt1, err := newRuntime(bundle, runtimeConfig{pollInterval: time.Second, checkpointDir: cpDir}, nil)
+	if err != nil {
+		t.Fatalf("expected valid checkpointDir to succeed, got %v", err)
+	}
+	rt1.tick(context.Background())
+	_ = rt1.runner.Close()
+	if got := rt1.lastResult.Workflow.Arbiters["a"].Delta.Outcomes; len(got) != 1 || got[0].Name != "Booted" {
+		t.Fatalf("expected Booted outcome on initial tick, got %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(cpDir, "workflow_checkpoint.json")); err != nil {
+		t.Fatalf("expected checkpoint file on disk: %v", err)
+	}
+
+	rt2, err := newRuntime(bundle, runtimeConfig{pollInterval: time.Second, checkpointDir: cpDir}, nil)
+	if err != nil {
+		t.Fatalf("expected restart with checkpointDir to succeed, got %v", err)
+	}
+	rt2.tick(context.Background())
+	_ = rt2.runner.Close()
+	if got := rt2.lastResult.Workflow.Arbiters["a"].Delta.Outcomes; len(got) != 0 {
+		t.Fatalf("expected Booted not to duplicate after checkpoint restore, got %+v", got)
 	}
 }

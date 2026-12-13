@@ -76,8 +76,12 @@ func loadGoogleSheet(uri string) ([]Fact, error) {
 		return nil, fmt.Errorf("gsheet: %s returned %d: %s", uri, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 
+	body, err := readBoundedHTTPBody(resp.Body, maxHTTPResponseBytes, "gsheet")
+	if err != nil {
+		return nil, err
+	}
 	var payload googleSheetsValuesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err := json.Unmarshal(body, &payload); err != nil {
 		return nil, fmt.Errorf("gsheet decode: %w", err)
 	}
 	return factsFromRows("gsheet", googleSheetRows(payload.Values))

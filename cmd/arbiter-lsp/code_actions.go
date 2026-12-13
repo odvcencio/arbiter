@@ -58,6 +58,19 @@ func (s *server) handleCodeAction(msg rpcMessage) rpcMessage {
 	var params codeActionParams
 	json.Unmarshal(msg.Params, &params)
 
+	var rawDiag struct {
+		Context struct {
+			Diagnostics []struct {
+				Range *lspRange `json:"range"`
+			} `json:"diagnostics"`
+		} `json:"context"`
+	}
+	_ = json.Unmarshal(msg.Params, &rawDiag)
+	diagRanges := make([]*lspRange, len(rawDiag.Context.Diagnostics))
+	for i, d := range rawDiag.Context.Diagnostics {
+		diagRanges[i] = d.Range
+	}
+
 	s.mu.Lock()
 	files := make(map[string]*fileState, len(s.files))
 	for key, value := range s.files {
@@ -71,11 +84,15 @@ func (s *server) handleCodeAction(msg rpcMessage) rpcMessage {
 		return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: []any{}}
 	}
 
-	actions := computeCodeActions(params.TextDocument.URI, current.content, files, params)
+	actions := computeCodeActionsWithRanges(params.TextDocument.URI, current.content, files, params, diagRanges)
 	return rpcMessage{JSONRPC: "2.0", ID: msg.ID, Result: actions}
 }
 
 func computeCodeActions(uri, content string, files map[string]*fileState, params codeActionParams) []map[string]any {
+	return computeCodeActionsWithRanges(uri, content, files, params, nil)
+}
+
+func computeCodeActionsWithRanges(uri, content string, files map[string]*fileState, params codeActionParams, diagRanges []*lspRange) []map[string]any {
 	doc := analyzeDocument(uri, content, files)
 	if doc == nil {
 		return nil
@@ -85,11 +102,19 @@ func computeCodeActions(uri, content string, files map[string]*fileState, params
 	char := params.Range.Start.Character
 	var actions []map[string]any
 
-	for _, diag := range params.Context.Diagnostics {
-		if action := missingOutcomeFieldAction(doc, line, char, diag.Message); action != nil {
+	for i, diag := range params.Context.Diagnostics {
+		diagLine, diagChar := line, char
+		if i < len(diagRanges) && diagRanges[i] != nil {
+			diagLine = diagRanges[i].Start.Line
+			diagChar = diagRanges[i].Start.Character
+		}
+		if action := missingOutcomeFieldAction(doc, diagLine, diagChar, diag.Message); action != nil {
 			actions = append(actions, action)
 		}
-		if action := lookupElseAction(doc, line, char, diag.Message); action != nil {
+		if action := lookupElseAction(doc, diagLine, diagChar, diag.Message); action != nil {
+			actions = append(actions, action)
+		}
+		if action := deadCodeQuickFixAction(doc, diagLine, diagChar, diag.Message); action != nil {
 			actions = append(actions, action)
 		}
 	}
@@ -119,11 +144,11 @@ func analyzeDocument(uri, content string, files map[string]*fileState) *analysis
 	if err != nil {
 		return doc
 	}
+	doc.parsed = parsed
 	program, err := ir.Lower(parsed.Root, parsed.Source, parsed.Lang)
 	if err != nil {
 		return doc
 	}
-	doc.parsed = parsed
 	doc.program = program
 	return doc
 }
@@ -526,6 +551,238 @@ func workspaceEditAction(title, kind, uri string, line, char int, newText string
 			},
 		},
 	}
+}
+
+func workspaceDeleteAction(title, kind, uri string, startLine, startChar, endLine, endChar int) map[string]any {
+	return map[string]any{
+		"title": title,
+		"kind":  kind,
+		"edit": map[string]any{
+			"changes": map[string]any{
+				uri: []map[string]any{{
+					"range": map[string]any{
+						"start": map[string]any{"line": startLine, "character": startChar},
+						"end":   map[string]any{"line": endLine, "character": endChar},
+					},
+					"newText": "",
+				}},
+			},
+		},
+	}
+}
+
+func deadCodeQuickFixAction(doc *analysisDoc, line, char int, message string) map[string]any {
+	isUnreachable := strings.Contains(message, "is unreachable")
+	isNeverMatch := strings.Contains(message, "can never match")
+	if (!isUnreachable && !isNeverMatch) || doc.parsed == nil || doc.parsed.Root == nil {
+		return nil
+	}
+
+	offset := doc.index.offset(line, char)
+	var node *gotreesitter.Node
+	var title string
+
+	switch {
+	case isUnreachable || strings.Contains(message, "candidate"):
+		node = smallestNodeContaining(doc.parsed.Root, doc.parsed.Lang, offset, "strategy_when_candidate", "strategy_else_candidate", "strategy_candidate")
+		if node == nil {
+			node = findStrategyCandidateNodeFromMessage(doc.parsed.Root, doc.parsed.Lang, []byte(doc.content), message)
+		}
+		if node == nil {
+			return nil
+		}
+		label := candidateActionLabel(node, doc.parsed.Lang, []byte(doc.content))
+		if isUnreachable {
+			if label != "" {
+				title = fmt.Sprintf("Remove unreachable candidate %s", label)
+			} else {
+				title = "Remove unreachable candidate"
+			}
+		} else {
+			if label != "" {
+				title = fmt.Sprintf("Remove always-false candidate %s", label)
+			} else {
+				title = "Remove always-false candidate"
+			}
+		}
+	case strings.HasPrefix(message, "flag "):
+		node = smallestNodeContaining(doc.parsed.Root, doc.parsed.Lang, offset, "flag_rule")
+		if node == nil {
+			node = findFlagRuleNodeFromMessage(doc.parsed.Root, doc.parsed.Lang, []byte(doc.content), message)
+		}
+		if node == nil {
+			return nil
+		}
+		title = "Remove always-false flag rule"
+	default:
+		node = smallestNodeContaining(doc.parsed.Root, doc.parsed.Lang, offset, "rule_declaration")
+		if node == nil {
+			node = findRuleNodeFromMessage(doc.parsed.Root, doc.parsed.Lang, []byte(doc.content), message)
+		}
+		if node == nil {
+			return nil
+		}
+		nameNode := node.ChildByFieldName("name", doc.parsed.Lang)
+		if nameNode != nil {
+			title = fmt.Sprintf("Remove always-false rule %s", sourceText(nameNode, []byte(doc.content)))
+		} else {
+			title = "Remove always-false rule"
+		}
+	}
+
+	startByte, endByte := cleanNodeRemovalRange(doc.content, int(node.StartByte()), int(node.EndByte()))
+	startLine, startChar := doc.index.byteToPosition(startByte)
+	endLine, endChar := doc.index.byteToPosition(endByte)
+	return workspaceDeleteAction(title, "quickfix", doc.uri, startLine, startChar, endLine, endChar)
+}
+
+func candidateActionLabel(node *gotreesitter.Node, lang *gotreesitter.Language, src []byte) string {
+	if node == nil {
+		return ""
+	}
+	if node.Type(lang) == "strategy_candidate" && node.NamedChildCount() > 0 {
+		node = node.NamedChild(0)
+	}
+	if actionNode := node.ChildByFieldName("action_name", lang); actionNode != nil {
+		return sourceText(actionNode, src)
+	}
+	return ""
+}
+
+func findRuleNodeFromMessage(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, message string) *gotreesitter.Node {
+	fields := strings.Fields(message)
+	if len(fields) < 2 || fields[0] != "rule" {
+		return nil
+	}
+	ruleName := fields[1]
+	for i := 0; i < int(root.NamedChildCount()); i++ {
+		child := root.NamedChild(i)
+		if child.Type(lang) != "rule_declaration" {
+			continue
+		}
+		if nameNode := child.ChildByFieldName("name", lang); nameNode != nil && sourceText(nameNode, src) == ruleName {
+			return child
+		}
+	}
+	return nil
+}
+
+func findStrategyCandidateNodeFromMessage(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, message string) *gotreesitter.Node {
+	// Format: "strategy <S> candidate <C> is unreachable..." or "... can never match..."
+	fields := strings.Fields(message)
+	if len(fields) < 4 || fields[0] != "strategy" || fields[2] != "candidate" {
+		return nil
+	}
+	stratName, candLabel := fields[1], fields[3]
+	var matched *gotreesitter.Node
+	for i := 0; i < int(root.NamedChildCount()); i++ {
+		child := root.NamedChild(i)
+		if child.Type(lang) != "strategy_declaration" {
+			continue
+		}
+		nameNode := child.ChildByFieldName("name", lang)
+		if nameNode == nil || sourceText(nameNode, src) != stratName {
+			continue
+		}
+		for j := 0; j < int(child.NamedChildCount()); j++ {
+			c := child.NamedChild(j)
+			if c.Type(lang) == "strategy_candidate" && candidateActionLabel(c, lang, src) == candLabel {
+				matched = c
+			}
+		}
+	}
+	return matched
+}
+
+func findFlagRuleNodeFromMessage(root *gotreesitter.Node, lang *gotreesitter.Language, src []byte, message string) *gotreesitter.Node {
+	// Format: "flag <F> rule <N> can never match..."
+	fields := strings.Fields(message)
+	if len(fields) < 4 || fields[0] != "flag" || fields[2] != "rule" {
+		return nil
+	}
+	flagName := fields[1]
+	var ruleIdx int
+	if _, err := fmt.Sscanf(fields[3], "%d", &ruleIdx); err != nil || ruleIdx < 0 {
+		return nil
+	}
+	for i := 0; i < int(root.NamedChildCount()); i++ {
+		child := root.NamedChild(i)
+		if child.Type(lang) != "flag_declaration" {
+			continue
+		}
+		nameNode := child.ChildByFieldName("name", lang)
+		if nameNode == nil || sourceText(nameNode, src) != flagName {
+			continue
+		}
+		idx := 0
+		for j := 0; j < int(child.NamedChildCount()); j++ {
+			c := child.NamedChild(j)
+			if c.Type(lang) != "flag_rule" {
+				continue
+			}
+			if idx == ruleIdx {
+				return c
+			}
+			idx++
+		}
+	}
+	return nil
+}
+
+func cleanNodeRemovalRange(content string, startByte, endByte int) (int, int) {
+	if startByte < 0 {
+		startByte = 0
+	}
+	if endByte > len(content) {
+		endByte = len(content)
+	}
+	if endByte < startByte {
+		endByte = startByte
+	}
+
+	lineStart := startByte
+	for lineStart > 0 && content[lineStart-1] != '\n' {
+		lineStart--
+	}
+	leadingOnlyWS := true
+	for i := lineStart; i < startByte; i++ {
+		if content[i] != ' ' && content[i] != '\t' {
+			leadingOnlyWS = false
+			break
+		}
+	}
+
+	if leadingOnlyWS {
+		trailEnd := endByte
+		for trailEnd < len(content) && (content[trailEnd] == ' ' || content[trailEnd] == '\t') {
+			trailEnd++
+		}
+		if trailEnd < len(content) && content[trailEnd] == '\r' && trailEnd+1 < len(content) && content[trailEnd+1] == '\n' {
+			startByte = lineStart
+			endByte = trailEnd + 2
+		} else if trailEnd < len(content) && content[trailEnd] == '\n' {
+			startByte = lineStart
+			endByte = trailEnd + 1
+		} else if trailEnd == len(content) {
+			startByte = lineStart
+			endByte = trailEnd
+			if startByte > 0 && content[startByte-1] == '\n' {
+				startByte--
+				if startByte > 0 && content[startByte-1] == '\r' {
+					startByte--
+				}
+			}
+		}
+		if startByte == 0 && endByte < len(content) {
+			if content[endByte] == '\r' && endByte+1 < len(content) && content[endByte+1] == '\n' {
+				endByte += 2
+			} else if content[endByte] == '\n' {
+				endByte++
+			}
+		}
+	}
+
+	return startByte, endByte
 }
 
 func buildTextIndex(content string) textIndex {

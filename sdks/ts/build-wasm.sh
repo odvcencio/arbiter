@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-repo="$(git rev-parse --show-toplevel)"
+repo="$(git rev-parse --show-toplevel 2>/dev/null || (cd ../.. && pwd))"
 mkdir -p wasm
 
 compiler="${ARBITER_WASM_COMPILER:-auto}"

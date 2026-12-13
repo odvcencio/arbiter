@@ -5,7 +5,9 @@ package arbiter
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -149,8 +151,15 @@ func normalizeHTTPValues(values map[string][]string) map[string]any {
 	if len(values) == 0 {
 		return nil
 	}
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
 	out := make(map[string]any, len(values))
-	for key, items := range values {
+	for _, key := range keys {
+		items := values[key]
 		normalized := normalizeHTTPKey(key)
 		switch len(items) {
 		case 0:
@@ -194,10 +203,13 @@ func normalizeHTTPKey(key string) string {
 }
 
 func coerceHTTPScalar(raw string) any {
-	if b, err := strconv.ParseBool(raw); err == nil {
-		return b
+	switch raw {
+	case "true":
+		return true
+	case "false":
+		return false
 	}
-	if n, err := strconv.ParseFloat(raw, 64); err == nil {
+	if n, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
 		return n
 	}
 	return raw

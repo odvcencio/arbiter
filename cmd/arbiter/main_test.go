@@ -858,3 +858,47 @@ func TestFormatCLIErrorIncludesSourceSnippetWhenFileExists(t *testing.T) {
 		t.Fatalf("expected source snippet and caret, got:\n%s", formatted)
 	}
 }
+
+func TestParseServeConfigPostgresDSN(t *testing.T) {
+	dsn := "postgres://arbiter:secret@db.internal:5432/arbiter?sslmode=disable"
+	cfg, err := parseServeConfig([]string{
+		"--grpc", "127.0.0.1:9081",
+		"--status", "127.0.0.1:9082",
+		"--postgres-dsn", dsn,
+	})
+	if err != nil {
+		t.Fatalf("parseServeConfig: %v", err)
+	}
+	if cfg.postgresDSN != dsn {
+		t.Fatalf("postgresDSN = %q, want %q", cfg.postgresDSN, dsn)
+	}
+	if cfg.grpcAddr != "127.0.0.1:9081" || cfg.statusAddr != "127.0.0.1:9082" || cfg.ephemeral {
+		t.Fatalf("unexpected serveConfig: %+v", cfg)
+	}
+}
+
+func TestParseServeConfigRejectsPostgresDSNWithEphemeral(t *testing.T) {
+	_, err := parseServeConfig([]string{
+		"--postgres-dsn", "postgres://arbiter:secret@db.internal:5432/arbiter",
+		"--ephemeral",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--postgres-dsn") || !strings.Contains(err.Error(), "--ephemeral") {
+		t.Fatalf("expected conflict error for --postgres-dsn + --ephemeral, got: %v", err)
+	}
+
+	err = runServe([]string{
+		"--postgres-dsn=postgres://arbiter:secret@db.internal:5432/arbiter",
+		"--ephemeral",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--postgres-dsn") || !strings.Contains(err.Error(), "--ephemeral") {
+		t.Fatalf("expected runServe conflict error for --postgres-dsn + --ephemeral, got: %v", err)
+	}
+
+	err = serveCmd(serveConfig{
+		postgresDSN: "postgres://arbiter:secret@db.internal:5432/arbiter",
+		ephemeral:   true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "--postgres-dsn") || !strings.Contains(err.Error(), "--ephemeral") {
+		t.Fatalf("expected serveCmd conflict error for --postgres-dsn + --ephemeral, got: %v", err)
+	}
+}

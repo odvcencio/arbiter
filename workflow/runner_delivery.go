@@ -691,25 +691,33 @@ func sinkHandlerKey(spec arbiter.ArbiterHandler) string {
 }
 
 func deliveryBackoff(attempt int, initial, max time.Duration) time.Duration {
-	if attempt <= 0 {
+	if initial <= 0 {
+		initial = time.Second
+	}
+	if max <= 0 || max < initial {
+		max = initial
+	}
+	if attempt <= 1 {
 		return initial
 	}
-	backoff := initial
-	for i := 1; i < attempt; i++ {
-		backoff = nextBackoff(backoff, max)
+	shift := min(attempt-1, 62)
+	if initial > max>>shift {
+		return max
 	}
-	return backoff
+	return initial << shift
 }
 
 func nextBackoff(current, max time.Duration) time.Duration {
 	if current <= 0 {
 		current = time.Second
 	}
-	next := current * 2
-	if next > max {
+	if max <= 0 || max < current {
+		return current
+	}
+	if current > max/2 {
 		return max
 	}
-	return next
+	return current * 2
 }
 
 func sleepContext(ctx context.Context, delay time.Duration) error {

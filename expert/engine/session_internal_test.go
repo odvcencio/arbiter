@@ -827,3 +827,64 @@ expert rule MatchBoth {
 		t.Fatalf("second Run outcomes = %d, want 1 (unchanged fact type B must stay in factsView)", len(res2.Outcomes))
 	}
 }
+
+func TestRunEnforcesMaxMutationsPerRunAfter1024Total(t *testing.T) {
+	program, err := Compile([]byte(`
+expert rule Bump {
+	when {
+		any item in facts.Item { item.v >= 1 }
+	}
+	then emit Seen { key: item.key, v: item.v }
+}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	session := NewSession(program, nil, nil, Options{MaxMutations: 10})
+	// Perform > 1024 external mutations via AssertFact/SyncFacts across independent Run calls.
+	for i := 0; i < 1100; i++ {
+		if _, err := session.SyncFacts([]Fact{{
+			Type:   "Item",
+			Key:    "k1",
+			Fields: map[string]any{"v": float64(i + 1)},
+		}}); err != nil {
+			t.Fatalf("SyncFacts %d: %v", i, err)
+		}
+		res, err := session.Run(context.Background())
+		if err != nil {
+			t.Fatalf("Run %d: %v", i, err)
+		}
+		if res.StopReason == StopMaxMutations {
+			t.Fatalf("Run %d hit lifetime StopMaxMutations at %d", i, res.Mutations)
+		}
+		session.TrimHistory(session.Checkpoint())
+	}
+}
+
+func TestUnmarshalProgramRejectsMismatchedRuleCount(t *testing.T) {
+	program, err := Compile([]byte(`
+expert rule RuleA {
+	when { input.ok == true }
+	then emit OutA { ok: true }
+}
+`))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	blob, err := program.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary: %v", err)
+	}
+	decoded, err := UnmarshalProgram(blob)
+	if err != nil {
+		t.Fatalf("UnmarshalProgram valid: %v", err)
+	}
+	decoded.rules = append(decoded.rules, Rule{Name: "Phantom"})
+	badBlob, err := decoded.MarshalBinary()
+	if err != nil {
+		t.Fatalf("MarshalBinary tampered: %v", err)
+	}
+	if _, err := UnmarshalProgram(badBlob); err == nil || !strings.Contains(err.Error(), "rule count mismatch") {
+		t.Fatalf("expected rule count mismatch error, got: %v", err)
+	}
+}

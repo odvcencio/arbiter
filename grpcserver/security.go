@@ -3,10 +3,12 @@ package grpcserver
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -20,28 +22,33 @@ import (
 
 // StaticTokenAuth validates one of a fixed set of bearer tokens.
 type StaticTokenAuth struct {
-	tokens map[string]struct{}
+	tokenHashes [][32]byte
 }
 
 // NewStaticTokenAuth creates an auth validator for one or more tokens.
 func NewStaticTokenAuth(tokens []string) (*StaticTokenAuth, error) {
-	allowed := make(map[string]struct{}, len(tokens))
+	seen := make(map[string]struct{}, len(tokens))
+	var hashes [][32]byte
 	for _, token := range tokens {
 		token = strings.TrimSpace(token)
 		if token == "" {
 			continue
 		}
-		allowed[token] = struct{}{}
+		if _, dup := seen[token]; dup {
+			continue
+		}
+		seen[token] = struct{}{}
+		hashes = append(hashes, sha256.Sum256([]byte(token)))
 	}
-	if len(allowed) == 0 {
+	if len(hashes) == 0 {
 		return nil, errors.New("at least one non-empty auth token is required")
 	}
-	return &StaticTokenAuth{tokens: allowed}, nil
+	return &StaticTokenAuth{tokenHashes: hashes}, nil
 }
 
 // UnaryServerInterceptor returns a unary auth interceptor.
 func (a *StaticTokenAuth) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
-	if a == nil || len(a.tokens) == 0 {
+	if a == nil || len(a.tokenHashes) == 0 {
 		return nil
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
@@ -54,7 +61,7 @@ func (a *StaticTokenAuth) UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 
 // StreamServerInterceptor returns a stream auth interceptor.
 func (a *StaticTokenAuth) StreamServerInterceptor() grpc.StreamServerInterceptor {
-	if a == nil || len(a.tokens) == 0 {
+	if a == nil || len(a.tokenHashes) == 0 {
 		return nil
 	}
 	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
@@ -70,7 +77,12 @@ func (a *StaticTokenAuth) authorize(ctx context.Context) error {
 	if token == "" {
 		return status.Error(codes.Unauthenticated, "missing authorization token")
 	}
-	if _, ok := a.tokens[token]; !ok {
+	candidate := sha256.Sum256([]byte(token))
+	matched := 0
+	for i := range a.tokenHashes {
+		matched |= subtle.ConstantTimeCompare(candidate[:], a.tokenHashes[i][:])
+	}
+	if matched != 1 {
 		return status.Error(codes.Unauthenticated, "invalid authorization token")
 	}
 	return nil
@@ -112,10 +124,16 @@ func ClientIdentity(ctx context.Context) string {
 		return "token:" + hex.EncodeToString(h[:8])
 	}
 	if p, ok := peer.FromContext(ctx); ok && p.Addr != nil {
-		return "peer:" + p.Addr.String()
+		addr := p.Addr.String()
+		if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+			return "peer:" + host
+		}
+		return "peer:" + addr
 	}
 	return "anonymous"
 }
+
+const maxRateLimiterBuckets = 16384
 
 type tokenBucketLimiter struct {
 	mu         sync.Mutex
@@ -192,7 +210,24 @@ func (l *tokenBucketLimiter) take(key string, now time.Time) (time.Duration, boo
 		l.pruneLocked(now)
 	}
 
-	state := l.buckets[key]
+	state, exists := l.buckets[key]
+	if !exists && len(l.buckets) >= maxRateLimiterBuckets {
+		l.pruneLocked(now)
+		if len(l.buckets) >= maxRateLimiterBuckets {
+			// Evict an oldest entry to keep bucket memory bounded under key spray.
+			var oldestKey string
+			var oldestAt time.Time
+			for k, s := range l.buckets {
+				if oldestKey == "" || s.updatedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = s.updatedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(l.buckets, oldestKey)
+			}
+		}
+	}
 	if state.updatedAt.IsZero() {
 		state.updatedAt = now
 		state.tokens = float64(l.burst)

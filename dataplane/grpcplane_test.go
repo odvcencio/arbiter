@@ -212,3 +212,9 @@ func newUpstreamClient(t *testing.T) (arbiterv1.ArbiterServiceClient, func()) {
 	}
 	return arbiterv1.NewArbiterServiceClient(conn), cleanup
 }
+
+func TestProtoTimeHandlesNilTimestamp(t *testing.T) {
+	if got := protoTime(nil); !got.IsZero() {
+		t.Fatalf("protoTime(nil) = %v, want zero time", got)
+	}
+}

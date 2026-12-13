@@ -22,7 +22,7 @@
 //	arbiter agent-status <target> [--json] [--fail-on-issues] — inspect one agent's status surface over gRPC
 //	arbiter control-status <target> [--json] [--fail-on-issues] — inspect one hosted control plane's status surface over gRPC
 //	arbiter status-issues [target] [--surface runtime|agent|control] [--json] — inspect the canonical status-issue vocabulary locally or from a live surface
-//	arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json] — start gRPC API
+//	arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json] [--postgres-dsn dsn] — start gRPC API
 //	arbiter completion <bash|zsh|fish>        — generate shell completion script
 package main
 
@@ -142,7 +142,7 @@ var commandUsages = map[string]string{
 	"agent-status":         "Usage: arbiter agent-status <target> [--json] [--fail-on-issues]",
 	"control-status":       "Usage: arbiter control-status <target> [--json] [--fail-on-issues]",
 	"status-issues":        "Usage: arbiter status-issues [target] [--surface runtime|agent|control] [--json]",
-	"serve":                "Usage: arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json]",
+	"serve":                "Usage: arbiter serve [--grpc :8081] [--status 127.0.0.1:8082] [--audit-file decisions.jsonl] [--bundle-file bundles.json] [--overrides-file overrides.json] [--postgres-dsn dsn]",
 	"completion":           "Usage: arbiter completion <bash|zsh|fish>",
 }
 
@@ -433,6 +433,7 @@ type serveConfig struct {
 	auditFile          string
 	bundleFile         string
 	overridesFile      string
+	postgresDSN        string
 	dataDir            string
 	logLevel           string
 	authTokens         []string
@@ -488,7 +489,7 @@ func remoteInspectOptions(targets []string, options cliOptions) remoteInspectCon
 	return cfg
 }
 
-func runServe(args []string) error {
+func parseServeConfig(args []string) (serveConfig, error) {
 	cfg := serveConfig{
 		grpcAddr:           "127.0.0.1:8081",
 		statusAddr:         "127.0.0.1:8082",
@@ -501,12 +502,12 @@ func runServe(args []string) error {
 		rateLimitRPM:       600_000,
 		rateLimitBurst:     20_000,
 	}
-	const values = "--grpc --status --audit-file --bundle-file --overrides-file --log-level --data-dir " +
+	const values = "--grpc --status --audit-file --bundle-file --overrides-file --postgres-dsn --log-level --data-dir " +
 		"--auth-token --auth-token-file --tls-cert --tls-key --tls-client-ca --session-ttl " +
 		"--max-recv-bytes --max-send-bytes --session-max --session-max-per-owner --rate-limit-rpm --rate-limit-burst"
 	_, options, err := parseArguments(args, 0, values, "--ephemeral")
 	if err != nil {
-		return err
+		return serveConfig{}, err
 	}
 	for _, setting := range []struct {
 		flag string
@@ -514,8 +515,9 @@ func runServe(args []string) error {
 	}{
 		{"--grpc", &cfg.grpcAddr}, {"--status", &cfg.statusAddr}, {"--audit-file", &cfg.auditFile},
 		{"--bundle-file", &cfg.bundleFile}, {"--overrides-file", &cfg.overridesFile},
-		{"--log-level", &cfg.logLevel}, {"--data-dir", &cfg.dataDir}, {"--auth-token-file", &cfg.authTokenFile},
-		{"--tls-cert", &cfg.tlsCertFile}, {"--tls-key", &cfg.tlsKeyFile}, {"--tls-client-ca", &cfg.tlsClientCAFile},
+		{"--postgres-dsn", &cfg.postgresDSN}, {"--log-level", &cfg.logLevel}, {"--data-dir", &cfg.dataDir},
+		{"--auth-token-file", &cfg.authTokenFile}, {"--tls-cert", &cfg.tlsCertFile},
+		{"--tls-key", &cfg.tlsKeyFile}, {"--tls-client-ca", &cfg.tlsClientCAFile},
 	} {
 		if len(options[setting.flag]) > 0 {
 			*setting.dest = options.value(setting.flag)
@@ -533,19 +535,36 @@ func runServe(args []string) error {
 		for _, value := range options[setting.flag] {
 			*setting.dest, err = parseIntFlag(setting.flag, value, setting.min)
 			if err != nil {
-				return err
+				return serveConfig{}, err
 			}
 		}
 	}
 	for _, value := range options["--session-ttl"] {
 		cfg.sessionTTL, err = time.ParseDuration(value)
 		if err != nil {
-			return fmt.Errorf("parse --session-ttl: %w", err)
+			return serveConfig{}, fmt.Errorf("parse --session-ttl: %w", err)
 		}
 	}
 	cfg.authTokens = options["--auth-token"]
 	cfg.ephemeral = options.enabled("--ephemeral")
+	if err := validateServeConfig(cfg); err != nil {
+		return serveConfig{}, err
+	}
+	return cfg, nil
+}
 
+func validateServeConfig(cfg serveConfig) error {
+	if strings.TrimSpace(cfg.postgresDSN) != "" && cfg.ephemeral {
+		return usageError("--postgres-dsn cannot be combined with --ephemeral")
+	}
+	return nil
+}
+
+func runServe(args []string) error {
+	cfg, err := parseServeConfig(args)
+	if err != nil {
+		return err
+	}
 	return serveCmd(cfg)
 }
 
@@ -1094,11 +1113,22 @@ func importCmd(path, outPath string) error {
 }
 
 func serveCmd(cfg serveConfig) error {
+	if err := validateServeConfig(cfg); err != nil {
+		return err
+	}
 	logger := observability.NewLogger(observability.ParseLevel(cfg.logLevel))
 
-	bundleFile, overridesFile, persistenceDir, err := resolveServePersistence(cfg.bundleFile, cfg.overridesFile, cfg.dataDir, cfg.ephemeral)
-	if err != nil {
-		return err
+	var (
+		bundleFile     string
+		overridesFile  string
+		persistenceDir string
+		err            error
+	)
+	if strings.TrimSpace(cfg.postgresDSN) == "" {
+		bundleFile, overridesFile, persistenceDir, err = resolveServePersistence(cfg.bundleFile, cfg.overridesFile, cfg.dataDir, cfg.ephemeral)
+		if err != nil {
+			return err
+		}
 	}
 
 	tokens, err := grpcutil.LoadAuthTokens(cfg.authTokens, cfg.authTokenFile)
@@ -1108,11 +1138,6 @@ func serveCmd(cfg serveConfig) error {
 	tlsConfig, err := grpcutil.LoadServerTLSConfig(cfg.tlsCertFile, cfg.tlsKeyFile, cfg.tlsClientCAFile)
 	if err != nil {
 		return err
-	}
-
-	lis, err := net.Listen("tcp", cfg.grpcAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.grpcAddr, err)
 	}
 
 	var sink audit.Sink = audit.NopSink{}
@@ -1133,18 +1158,77 @@ func serveCmd(cfg serveConfig) error {
 	}
 
 	registry := grpcserver.NewRegistry()
-	if bundleFile != "" {
+	store := overrides.NewStore()
+
+	var (
+		bundleBackend   grpcserver.BundleBackend
+		overrideBackend overrides.OverrideBackend
+	)
+	if strings.TrimSpace(cfg.postgresDSN) != "" {
+		pgBundles, err := grpcserver.NewPostgresBundleBackend(cfg.postgresDSN)
+		if err != nil {
+			return fmt.Errorf("open postgres bundle backend: %w", err)
+		}
+		defer pgBundles.Close()
+		pgOverrides, err := overrides.NewPostgresOverrideBackend(cfg.postgresDSN)
+		if err != nil {
+			return fmt.Errorf("open postgres override backend: %w", err)
+		}
+		defer pgOverrides.Close()
+		bundleBackend = pgBundles
+		overrideBackend = pgOverrides
+	}
+
+	serverCtx, cancelServer := context.WithCancel(context.Background())
+	defer cancelServer()
+
+	if bundleBackend != nil {
+		if err := registry.UseBackend(serverCtx, bundleBackend); err != nil {
+			return fmt.Errorf("open bundle registry: %w", err)
+		}
+	} else if bundleFile != "" {
 		registry, err = grpcserver.NewFileRegistry(bundleFile)
 		if err != nil {
 			return fmt.Errorf("open bundle registry: %w", err)
 		}
 	}
-	store := overrides.NewStore()
-	if overridesFile != "" {
+	if overrideBackend != nil {
+		if err := store.UseBackend(serverCtx, overrideBackend); err != nil {
+			return fmt.Errorf("open override store: %w", err)
+		}
+	} else if overridesFile != "" {
 		store, err = overrides.NewFileStore(overridesFile)
 		if err != nil {
 			return fmt.Errorf("open override store: %w", err)
 		}
+	}
+
+	lis, err := net.Listen("tcp", cfg.grpcAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", cfg.grpcAddr, err)
+	}
+
+	if bundleBackend != nil {
+		go func() {
+			if err := bundleBackend.StartSync(serverCtx, func() {
+				if err := registry.SyncFromBackend(serverCtx); err != nil {
+					logger.Error("bundle backend sync failed", observability.KeyError, err.Error())
+				}
+			}); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("bundle backend listener stopped", observability.KeyError, err.Error())
+			}
+		}()
+	}
+	if overrideBackend != nil {
+		go func() {
+			if err := overrideBackend.StartSync(serverCtx, func() {
+				if err := store.SyncFromBackend(serverCtx); err != nil {
+					logger.Error("override backend sync failed", observability.KeyError, err.Error())
+				}
+			}); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Error("override backend listener stopped", observability.KeyError, err.Error())
+			}
+		}()
 	}
 
 	sessions := grpcserver.NewSessionStore()
@@ -1168,10 +1252,6 @@ func serveCmd(cfg serveConfig) error {
 	streamInterceptors := []grpc.StreamServerInterceptor{
 		grpcserver.StreamRecoveryInterceptor(logger),
 	}
-	if limiter := grpcserver.NewRateLimiter(cfg.rateLimitRPM, cfg.rateLimitBurst); limiter != nil {
-		unaryInterceptors = append(unaryInterceptors, limiter.UnaryServerInterceptor())
-		streamInterceptors = append(streamInterceptors, limiter.StreamServerInterceptor())
-	}
 	if len(tokens) > 0 {
 		auth, err := grpcserver.NewStaticTokenAuth(tokens)
 		if err != nil {
@@ -1179,6 +1259,10 @@ func serveCmd(cfg serveConfig) error {
 		}
 		unaryInterceptors = append(unaryInterceptors, auth.UnaryServerInterceptor())
 		streamInterceptors = append(streamInterceptors, auth.StreamServerInterceptor())
+	}
+	if limiter := grpcserver.NewRateLimiter(cfg.rateLimitRPM, cfg.rateLimitBurst); limiter != nil {
+		unaryInterceptors = append(unaryInterceptors, limiter.UnaryServerInterceptor())
+		streamInterceptors = append(streamInterceptors, limiter.StreamServerInterceptor())
 	}
 
 	serverOptions := []grpc.ServerOption{
@@ -1240,7 +1324,7 @@ func serveCmd(cfg serveConfig) error {
 		"arbiter gRPC listening",
 		"addr", cfg.grpcAddr,
 		"status_addr", cfg.statusAddr,
-		"persistent_state", persistenceDir != "",
+		"persistent_state", persistenceDir != "" || strings.TrimSpace(cfg.postgresDSN) != "",
 		"state_dir", persistenceDir,
 		"auth_enabled", len(tokens) > 0,
 		"tls_enabled", tlsConfig != nil,

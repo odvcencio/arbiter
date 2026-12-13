@@ -60,12 +60,28 @@ func NewServerWithLoggerAndSessions(registry *Registry, store *overrides.Store, 
 	if sessions == nil {
 		sessions = NewSessionStore()
 	}
+	sessions.SetOnEvict(func(handle *ExpertSession) {
+		bundleName := sessionMetricBundleName(handle, registry)
+		activeSessions.WithLabelValues(bundleName).Dec()
+	})
 	return &Server{
 		registry:  registry,
 		sessions:  sessions,
 		overrides: store,
 		audit:     sink,
 		logger:    logger,
+	}
+}
+
+func (s *Server) writeAudit(ctx context.Context, event audit.DecisionEvent) {
+	if s.audit == nil {
+		return
+	}
+	if err := s.audit.WriteDecision(ctx, event); err != nil && s.logger != nil {
+		s.logger.Warn("audit write failed",
+			observability.KeyBundleID, event.BundleID,
+			"kind", event.Kind,
+			observability.KeyError, err.Error())
 	}
 }
 
@@ -85,7 +101,7 @@ func (s *Server) PublishBundle(ctx context.Context, req *arbiterv1.PublishBundle
 	s.logger.Info("bundle published",
 		observability.KeyBundleName, bundle.Name,
 		observability.KeyBundleID, bundle.ID)
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  bundle.ID,
 		Kind:      "bundle",
@@ -135,7 +151,7 @@ func (s *Server) ActivateBundle(ctx context.Context, req *arbiterv1.ActivateBund
 	s.logger.Info("bundle activated",
 		observability.KeyBundleName, bundle.Name,
 		observability.KeyBundleID, bundle.ID)
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  bundle.ID,
 		Kind:      "bundle",
@@ -164,7 +180,7 @@ func (s *Server) RollbackBundle(ctx context.Context, req *arbiterv1.RollbackBund
 	s.logger.Info("bundle rolled back",
 		observability.KeyBundleName, bundle.Name,
 		observability.KeyBundleID, bundle.ID)
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  bundle.ID,
 		Kind:      "bundle",
@@ -229,7 +245,10 @@ func (s *Server) WatchOverrides(req *arbiterv1.WatchOverridesRequest, stream arb
 		select {
 		case <-stream.Context().Done():
 			return stream.Context().Err()
-		case event := <-events:
+		case event, ok := <-events:
+			if !ok {
+				return status.Error(codes.Aborted, "override watch subscriber lagged; reconnect to resync")
+			}
 			if err := stream.Send(s.protoOverrideEvent(event)); err != nil {
 				return err
 			}
@@ -258,7 +277,10 @@ func (s *Server) WatchBundles(req *arbiterv1.WatchBundlesRequest, stream arbiter
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case event := <-events:
+		case event, ok := <-events:
+			if !ok {
+				return status.Error(codes.Aborted, "bundle watch subscriber lagged; reconnect to resync")
+			}
 			if event.Bundle == nil {
 				continue
 			}
@@ -342,7 +364,7 @@ func (s *Server) EvaluateRules(ctx context.Context, req *arbiterv1.EvaluateRules
 	}
 
 	overrideSnapshot := decision.OverrideSnapshot()
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp:           decision.EvalTime(),
 		RequestID:           req.GetRequestId(),
 		BundleID:            bundle.ID,
@@ -423,7 +445,7 @@ func (s *Server) ResolveFlag(ctx context.Context, req *arbiterv1.ResolveFlagRequ
 		}
 	}
 
-	_ = s.audit.WriteDecision(ctx, event)
+	s.writeAudit(ctx, event)
 
 	variant = eval.Variant.Name
 	return &arbiterv1.ResolveFlagResponse{
@@ -479,7 +501,7 @@ func (s *Server) EvaluateStrategy(ctx context.Context, req *arbiterv1.EvaluateSt
 	}
 
 	overrideSnapshot := decision.OverrideSnapshot()
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: decision.EvalTime(),
 		RequestID: req.GetRequestId(),
 		BundleID:  bundle.ID,
@@ -524,7 +546,7 @@ func (s *Server) SetRuleOverride(ctx context.Context, req *arbiterv1.SetRuleOver
 	if err := s.overrides.SetRule(req.GetBundleId(), req.GetRuleName(), ov); err != nil {
 		return nil, status.Errorf(codes.Internal, "persist rule override: %v", err)
 	}
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  req.GetBundleId(),
 		Kind:      "override",
@@ -556,7 +578,7 @@ func (s *Server) SetFlagOverride(ctx context.Context, req *arbiterv1.SetFlagOver
 	if err := s.overrides.SetFlag(req.GetBundleId(), req.GetFlagKey(), ov); err != nil {
 		return nil, status.Errorf(codes.Internal, "persist flag override: %v", err)
 	}
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  req.GetBundleId(),
 		Kind:      "override",
@@ -594,7 +616,7 @@ func (s *Server) SetFlagRuleOverride(ctx context.Context, req *arbiterv1.SetFlag
 		return nil, status.Errorf(codes.Internal, "persist flag rule override: %v", err)
 	}
 	ruleIndex := int(req.GetRuleIndex())
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  req.GetBundleId(),
 		Kind:      "override",
@@ -638,7 +660,7 @@ func (s *Server) SetStrategyOverride(ctx context.Context, req *arbiterv1.SetStra
 		return nil, status.Errorf(codes.Internal, "persist strategy override: %v", err)
 	}
 
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		BundleID:  req.GetBundleId(),
 		Kind:      "override",

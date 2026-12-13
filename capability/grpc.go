@@ -88,21 +88,37 @@ func (a *GRPCAdapter) BindRunnerOptions(ctx context.Context, opts workflow.Runne
 	if err != nil {
 		return opts, nil, err
 	}
-	if len(manifest.Sources) > 0 && opts.SourceCapabilities == nil {
-		opts.SourceCapabilities = make(map[string]workflow.SourceCapabilitySpec, len(manifest.Sources))
-	}
-	for scheme, item := range manifest.Sources {
-		opts.SourceCapabilities[scheme] = workflow.SourceCapabilitySpec{
-			Owner:       workflow.CapabilityOwnerPlugin,
-			Description: item.Description,
+	for kind := range manifest.Sinks {
+		if _, exists := opts.Handlers[kind]; exists {
+			return opts, nil, fmt.Errorf("capability sink kind %q already registered", kind)
 		}
+	}
+	for kind := range manifest.Workers {
+		if _, exists := opts.WorkerHandlers[kind]; exists {
+			return opts, nil, fmt.Errorf("capability worker kind %q already registered", kind)
+		}
+	}
+
+	next := opts
+	if len(manifest.Sources) > 0 {
+		nextSources := make(map[string]workflow.SourceCapabilitySpec, len(opts.SourceCapabilities)+len(manifest.Sources))
+		for k, v := range opts.SourceCapabilities {
+			nextSources[k] = v
+		}
+		for scheme, item := range manifest.Sources {
+			nextSources[scheme] = workflow.SourceCapabilitySpec{
+				Owner:       workflow.CapabilityOwnerPlugin,
+				Description: item.Description,
+			}
+		}
+		next.SourceCapabilities = nextSources
 	}
 
 	baseLoader := opts.Loader
 	if baseLoader == nil {
 		baseLoader = defaultSourceLoader
 	}
-	opts.Loader = func(ctx context.Context, target string) ([]expert.Fact, error) {
+	next.Loader = func(ctx context.Context, target string) ([]expert.Fact, error) {
 		scheme := sourceScheme(target)
 		if _, ok := manifest.Sources[scheme]; ok {
 			resp, err := a.client.LoadSource(ctx, &arbiterv1.LoadSourceRequest{Target: target})
@@ -114,66 +130,72 @@ func (a *GRPCAdapter) BindRunnerOptions(ctx context.Context, opts workflow.Runne
 		return baseLoader(ctx, target)
 	}
 
-	if len(manifest.Sinks) > 0 && opts.Handlers == nil {
-		opts.Handlers = make(map[arbiter.ArbiterHandlerKind]workflow.OutcomeHandler, len(manifest.Sinks))
-	}
-	if len(manifest.Sinks) > 0 && opts.SinkCapabilities == nil {
-		opts.SinkCapabilities = make(map[arbiter.ArbiterHandlerKind]workflow.HandlerCapabilitySpec, len(manifest.Sinks))
-	}
-	for kind := range manifest.Sinks {
-		if _, exists := opts.Handlers[kind]; exists {
-			return opts, nil, fmt.Errorf("capability sink kind %q already registered", kind)
+	if len(manifest.Sinks) > 0 {
+		nextHandlers := make(map[arbiter.ArbiterHandlerKind]workflow.OutcomeHandler, len(opts.Handlers)+len(manifest.Sinks))
+		for k, v := range opts.Handlers {
+			nextHandlers[k] = v
 		}
-		opts.SinkCapabilities[kind] = workflow.HandlerCapabilitySpec{
-			Owner:       workflow.CapabilityOwnerPlugin,
-			Description: manifest.Sinks[kind].Description,
+		nextSinkCaps := make(map[arbiter.ArbiterHandlerKind]workflow.HandlerCapabilitySpec, len(opts.SinkCapabilities)+len(manifest.Sinks))
+		for k, v := range opts.SinkCapabilities {
+			nextSinkCaps[k] = v
 		}
-		opts.Handlers[kind] = workflow.OutcomeHandlerFunc(func(ctx context.Context, delivery workflow.Delivery) error {
-			req, err := protoDeliverOutcomeRequest(delivery)
-			if err != nil {
+		for kind := range manifest.Sinks {
+			nextSinkCaps[kind] = workflow.HandlerCapabilitySpec{
+				Owner:       workflow.CapabilityOwnerPlugin,
+				Description: manifest.Sinks[kind].Description,
+			}
+			nextHandlers[kind] = workflow.OutcomeHandlerFunc(func(ctx context.Context, delivery workflow.Delivery) error {
+				req, err := protoDeliverOutcomeRequest(delivery)
+				if err != nil {
+					return err
+				}
+				_, err = a.client.DeliverOutcome(ctx, req)
 				return err
-			}
-			_, err = a.client.DeliverOutcome(ctx, req)
-			return err
-		})
+			})
+		}
+		next.Handlers = nextHandlers
+		next.SinkCapabilities = nextSinkCaps
 	}
 
-	if len(manifest.Workers) > 0 && opts.WorkerHandlers == nil {
-		opts.WorkerHandlers = make(map[arbiter.ArbiterHandlerKind]workflow.WorkerHandler, len(manifest.Workers))
-	}
-	if len(manifest.Workers) > 0 && opts.WorkerCapabilities == nil {
-		opts.WorkerCapabilities = make(map[arbiter.ArbiterHandlerKind]workflow.HandlerCapabilitySpec, len(manifest.Workers))
-	}
-	for kind := range manifest.Workers {
-		if _, exists := opts.WorkerHandlers[kind]; exists {
-			return opts, nil, fmt.Errorf("capability worker kind %q already registered", kind)
+	if len(manifest.Workers) > 0 {
+		nextWorkers := make(map[arbiter.ArbiterHandlerKind]workflow.WorkerHandler, len(opts.WorkerHandlers)+len(manifest.Workers))
+		for k, v := range opts.WorkerHandlers {
+			nextWorkers[k] = v
 		}
-		opts.WorkerCapabilities[kind] = workflow.HandlerCapabilitySpec{
-			Owner:       workflow.CapabilityOwnerPlugin,
-			Description: manifest.Workers[kind].Description,
+		nextWorkerCaps := make(map[arbiter.ArbiterHandlerKind]workflow.HandlerCapabilitySpec, len(opts.WorkerCapabilities)+len(manifest.Workers))
+		for k, v := range opts.WorkerCapabilities {
+			nextWorkerCaps[k] = v
 		}
-		opts.WorkerHandlers[kind] = workflow.WorkerHandlerFunc(func(ctx context.Context, invocation workflow.WorkerInvocation) (workflow.WorkerExecution, error) {
-			req, err := protoExecuteWorkerRequest(invocation)
-			if err != nil {
-				return workflow.WorkerExecution{}, err
+		for kind := range manifest.Workers {
+			nextWorkerCaps[kind] = workflow.HandlerCapabilitySpec{
+				Owner:       workflow.CapabilityOwnerPlugin,
+				Description: manifest.Workers[kind].Description,
 			}
-			resp, err := a.client.ExecuteWorker(ctx, req)
-			if err != nil {
-				return workflow.WorkerExecution{}, err
-			}
-			facts, err := expertFactsFromProto(resp.GetFacts())
-			if err != nil {
-				return workflow.WorkerExecution{}, err
-			}
-			outcomes, err := expertOutcomesFromProto(resp.GetOutcomes())
-			if err != nil {
-				return workflow.WorkerExecution{}, err
-			}
-			return workflow.WorkerExecution{Facts: facts, Outcomes: outcomes}, nil
-		})
+			nextWorkers[kind] = workflow.WorkerHandlerFunc(func(ctx context.Context, invocation workflow.WorkerInvocation) (workflow.WorkerExecution, error) {
+				req, err := protoExecuteWorkerRequest(invocation)
+				if err != nil {
+					return workflow.WorkerExecution{}, err
+				}
+				resp, err := a.client.ExecuteWorker(ctx, req)
+				if err != nil {
+					return workflow.WorkerExecution{}, err
+				}
+				facts, err := expertFactsFromProto(resp.GetFacts())
+				if err != nil {
+					return workflow.WorkerExecution{}, err
+				}
+				outcomes, err := expertOutcomesFromProto(resp.GetOutcomes())
+				if err != nil {
+					return workflow.WorkerExecution{}, err
+				}
+				return workflow.WorkerExecution{Facts: facts, Outcomes: outcomes}, nil
+			})
+		}
+		next.WorkerHandlers = nextWorkers
+		next.WorkerCapabilities = nextWorkerCaps
 	}
 
-	return opts, manifest, nil
+	return next, manifest, nil
 }
 
 func manifestFromProto(resp *arbiterv1.GetCapabilitiesResponse) *Manifest {

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+## [1.18.0] — 2026-12-13
+
+### Added
+
+- **Durable continuous arbiter checkpoints.** Added `Session.ExportState` / `Session.ImportState` (`expert/engine/state.go`), `RunnerOptions.CheckpointDir` (`workflow/checkpoint.go`), and `arbiter-runtime --checkpoint <dir>` so continuous arbiters persist working-memory facts, truth-maintenance state, `emitted` outcome dedup keys, temporal cooldowns/debounces, and last-known-good source snapshots atomically across restarts.
+- **Multi-replica PostgreSQL control-plane storage.** Added `BundleBackend` (`grpcserver/storage.go`) and `OverrideBackend` (`overrides/storage.go`) implementations backed by PostgreSQL tables plus `LISTEN`/`NOTIFY` cross-replica watch synchronization (`--postgres-dsn` on `arbiter serve`, mutually exclusive with `--ephemeral`).
+- **Embedded CorkscrewDB capability module.** Added nested module `m31labs.dev/arbiter/contrib/corkscrew` (`contrib/corkscrew/`) integrating CorkscrewDB (`m31labs.dev/corkscrewdb`) and its bundled pure-Go Omni-563K embedder both in-process (`Plugin.BindRunnerOptions`, `Plugin.RegisterFactSource`) and over gRPC `CapabilityService` (`cmd/arbiter-corkscrew`) for `corkscrew://` semantic sources, outcome memory sinks, and search/put workers.
+- **Multi-module LSP workspace features.** Added `workspace/symbol`, cross-module `textDocument/definition`, `textDocument/references`, and `textDocument/rename` across `import` aliases (`cmd/arbiter-lsp/workspace.go`), `textDocument/inlayHint` for folded `const` values and `input from proto|go` schema types (`cmd/arbiter-lsp/inlay_hints.go`), and dead-code `quickfix` code actions (`cmd/arbiter-lsp/code_actions.go`).
+- **Static conflict analysis and differential property testing.** Added `analyzeProgram` (`analyze.go`) surfaced by `arbiter check --strict` to warn on contradictory `and` conjunctions, equal-priority conflicting actions (`Allow`/`Deny`, `Approve`/`Block`/`Reject`), shadowed strategy/flag arms, and uncovered boolean branches in strategies without `else`, plus 360 deterministic generated property tests across VM, JSON context, `bundle/wire`, and `gameai` integer profiles (`conformance/differential_test.go`).
+- **Python async clients, TS tests, and fuzz/race CI gates.** Added `AsyncArbiterClient`, `AsyncControlClient`, `AsyncAgentClient`, and `AsyncRuntimeClient` (`sdks/python/src/arbiter_sdk/async_client.py`) with offline `pytest` coverage, `sdks/ts/runtime_test.ts` via `node:test`, `FuzzFormatIdempotent` / `FuzzDecimalParseAndOps` / `FuzzUnmarshalProgram`, a CI `-race` job (`.github/workflows/ci.yml`), and `scripts/check-sdk-versions.sh` gated in `.github/workflows/release.yml`.
+
+### Changed
+
+- **Zero-allocation `per_fact` evaluation.** Replaced per-fact `evalCtx` cloning in `expert/engine.evalPerFact` with a reusable `singleFactDataContext` overlay (`expert/engine/perfact_ctx.go`), improving `BenchmarkSessionPerFact` throughput by ~3.4–3.9x and reducing allocations by ~9–9.5x while respecting `evalContextIgnoringOwnMutation`.
+- **SDK, WASM, and Kubernetes hardening.** Rebuilt `sdks/ts/wasm/arbiter.wasm` via TinyGo (`8,913,515` B raw), made `sdks/ts/arbiter.ts` browser-safe by removing top-level Node built-in imports, added atomic workflow-failure rollback in `cmd/arbiter-wasm/arbiter.ts`, added non-panicking `try_json_to_struct` + `grpc://`/`grpcs://` scheme normalization in `sdks/rust/src/lib.rs`, synced SDK versions (`1.18.0`), and hardened `deploy/k8s.yaml` with `namespace: arbiter-system`, non-root UID/GID, read-only root filesystem, and dropped capabilities.
+
+### Fixed
+
+- **Five-pass security, bounds, and stability hardening.**
+  - Fixed decimal `Div` precision scaling/truncation, empty-coefficient zero handling, bare-dot parsing, and strict integer/bps IR parsing (`decimal`, `internal/parseutil`, `ir`).
+  - Fixed bytecode tag-span checks, `uint32` wraparound via `uint64` arithmetic, bundle wire table-cell caps, span validation, Ed25519 key-length checks, and signed trailer checks (`bytecode`, `bundle`, `vm`).
+  - Added 128-bit random session IDs, cross-tenant session ownership enforcement, constant-time SHA-256 bearer token matching, port-stripped bounded rate-limit buckets, read-only enforcement on `arbiter-agent` mutation RPCs, backpressure closure (`codes.Aborted`) on slow watch streams, explicit-deny blocking in `authz`, deterministic `httpmw` normalization, and durable `fsync` directory writes (`grpcserver`, `authz`, `overrides`, `audit`, `internal/atomicfile`, `cmd/arbiter-agent`).
+  - Enforced base-directory and symlink containment in `input from proto|go` and module imports, passed resolver-returned bytes directly in in-memory module loading, and added missing `tree.Release()` / nil-child guards (`proto_resolve.go`, `module.go`, `sourceunit.go`, `gostruct`, `protoschema`, `expert/factsource/terraform.go`).
+  - Changed `MaxMutations` enforcement to per-`Run()`, compacted `TrimHistory` slices, eliminated `deliveryBackoff` overflow, closed stale audit sinks on `Reload`/`Close`, fixed cyclic `cloneReflectValue` and worker multi-key merging, added 10 MiB JSONL scanner bounds + 32 MiB HTTP response caps, prevented `syscall/js` early callback release in WASM, and fixed typed-nil `protoTime` and nil bundle guards in `dataplane` (`expert/engine`, `workflow`, `expert/factsource`, `cmd/arbiter-runtime`, `cmd/arbiter-wasm`, `dataplane`, `capability`).
+
 ## [1.17.0] — 2026-12-13
 
 ### Added

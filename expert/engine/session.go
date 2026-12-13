@@ -437,10 +437,26 @@ func (s *Session) TrimHistory(mark Checkpoint) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if mark.outcomeCount > 0 && mark.outcomeCount <= len(s.outcomes) {
-		s.outcomes = s.outcomes[mark.outcomeCount:]
+		rem := copy(s.outcomes, s.outcomes[mark.outcomeCount:])
+		clear(s.outcomes[rem:])
+		if cap(s.outcomes) > 256 && rem*4 < cap(s.outcomes) {
+			compacted := make([]Outcome, rem)
+			copy(compacted, s.outcomes[:rem])
+			s.outcomes = compacted
+		} else {
+			s.outcomes = s.outcomes[:rem]
+		}
 	}
 	if mark.activationCount > 0 && mark.activationCount <= len(s.activations) {
-		s.activations = s.activations[mark.activationCount:]
+		rem := copy(s.activations, s.activations[mark.activationCount:])
+		clear(s.activations[rem:])
+		if cap(s.activations) > 256 && rem*4 < cap(s.activations) {
+			compacted := make([]Activation, rem)
+			copy(compacted, s.activations[:rem])
+			s.activations = compacted
+		} else {
+			s.activations = s.activations[:rem]
+		}
 	}
 }
 
@@ -1298,61 +1314,81 @@ func (s *Session) evalPerFact(rule Rule, header compiler.RuleHeader, evaluator *
 		return nil, nil
 	}
 	factType := rule.FactDeps[0]
-	factsOfType, ok := s.facts[factType]
-	if !ok {
-		// Also check external facts
-		factsOfType, ok = s.externalFacts[factType]
-		if !ok {
+	factsTypeKey := "facts." + factType
+
+	var items []any
+	var factsOfType map[string]Fact
+	if dc != nil && dc != s.dc {
+		if v := dc.Get(factsTypeKey); v.Typ == vm.TypeList {
+			items, _ = v.Any.([]any)
+		}
+		if len(items) == 0 {
 			return nil, nil
+		}
+	} else {
+		var ok bool
+		factsOfType, ok = s.facts[factType]
+		if !ok {
+			// Also check external facts
+			factsOfType, ok = s.externalFacts[factType]
+			if !ok {
+				return nil, nil
+			}
+		} else if _, dirty := s.dirtyFacts[factType]; !dirty {
+			if viewItems, ok := s.factsView[factType].([]any); ok && len(viewItems) == len(factsOfType) {
+				items = viewItems
+			}
 		}
 	}
 
+	if dc == nil {
+		dc = s.dc
+	}
+	factCtx := newSingleFactDataContext(dc, factType, factsTypeKey)
+
 	var results []vm.MatchedRule
+	if items != nil {
+		for _, item := range items {
+			var key string
+			if m, ok := item.(map[string]any); ok {
+				key, _ = m["key"].(string)
+			}
+			var err error
+			results, err = s.evalSinglePerFact(rule, header, evaluator, factCtx, rc, factType, key, item, results)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return results, nil
+	}
+
 	// Sorted by fact key: match order decides action application order.
 	for _, key := range sortedKeys(factsOfType) {
-		fact := factsOfType[key]
-		// Build a temporary context with this single fact as the only fact of its type
-		tempCtx := s.buildSingleFactContext(factType, fact)
-		tempDC := vm.DataFromMap(tempCtx, s.pool)
-		ok, _, mr, _, err := s.evalRule(rule, header, evaluator, tempDC, rc)
+		var err error
+		results, err = s.evalSinglePerFact(rule, header, evaluator, factCtx, rc, factType, key, factEvalFields(factsOfType[key], s.evalNow), results)
 		if err != nil {
-			// Under the integer profile an error is a rule violation the host
-			// must see. In the default profile it keeps the old behavior of
-			// skipping the fact.
-			if s.opts.NumericProfile == vm.NumericInteger {
-				return nil, fmt.Errorf("expert rule %s fact %s/%s: %w", rule.Name, factType, key, err)
-			}
-			continue
+			return nil, err
 		}
-		if !ok {
-			continue
-		}
-		results = append(results, mr)
 	}
 	return results, nil
 }
 
-// buildSingleFactContext creates an evaluation context where only one fact of
-// the given type exists, allowing the quantifier to bind to exactly that fact.
-func (s *Session) buildSingleFactContext(factType string, fact Fact) map[string]any {
-	ctx := make(map[string]any, len(s.evalCtx))
-	for k, v := range s.evalCtx {
-		ctx[k] = v
+func (s *Session) evalSinglePerFact(rule Rule, header compiler.RuleHeader, evaluator *vm.Evaluator, factCtx *singleFactDataContext, rc *govern.RequestCache, factType, key string, item any, results []vm.MatchedRule) ([]vm.MatchedRule, error) {
+	factCtx.setFact(item)
+	ok, _, mr, _, err := s.evalRule(rule, header, evaluator, factCtx, rc)
+	if err != nil {
+		// Under the integer profile an error is a rule violation the host
+		// must see. In the default profile it keeps the old behavior of
+		// skipping the fact.
+		if s.opts.NumericProfile == vm.NumericInteger {
+			return nil, fmt.Errorf("expert rule %s fact %s/%s: %w", rule.Name, factType, key, err)
+		}
+		return results, nil
 	}
-	// Override the facts for this type with just this one fact
-	factsMap, ok := ctx["facts"].(map[string]any)
 	if !ok {
-		factsMap = make(map[string]any)
+		return results, nil
 	}
-	// Clone the facts map so we don't mutate the shared one
-	newFacts := make(map[string]any, len(factsMap))
-	for k, v := range factsMap {
-		newFacts[k] = v
-	}
-	// Replace this fact type with a single-element list
-	newFacts[factType] = []any{factEvalFields(fact, s.evalNow)}
-	ctx["facts"] = newFacts
-	return ctx
+	return append(results, mr), nil
 }
 
 func (s *Session) evalRule(rule Rule, header compiler.RuleHeader, evaluator *vm.Evaluator, dc vm.DataContext, rc *govern.RequestCache) (bool, bool, vm.MatchedRule, []govern.ArbitraceStep, error) {

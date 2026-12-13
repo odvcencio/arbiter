@@ -55,6 +55,29 @@ with ControlClient("http://127.0.0.1:8081") as control:
     print(status.bundles.active_total, status.sessions.active)
 ```
 
+## Async Client
+
+For `asyncio` applications, use `AsyncArbiterClient`, `AsyncRuntimeClient`,
+`AsyncAgentClient`, and `AsyncControlClient` (backed by `grpc.aio`):
+
+```python
+import asyncio
+from arbiter_sdk import AsyncArbiterClient
+
+async def main() -> None:
+    async with AsyncArbiterClient("http://127.0.0.1:8081", token="...") as client:
+        result = await client.evaluate_rules(
+            bundle_name="checkout",
+            context={"user": {"score": 720}},
+        )
+        print(len(result.matched))
+
+        async for event in client.watch_bundles(active_only=True):
+            print(event.name, event.type)
+
+asyncio.run(main())
+```
+
 ## Capability Plugins
 
 ```python

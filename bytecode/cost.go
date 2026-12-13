@@ -29,8 +29,11 @@ func (rs *CompiledRuleset) WorstCaseCost(loopBound int) (int, string) {
 	var (
 		worst int
 		name  string
+		strs  []string
 	)
-	strs := rs.Constants.Strings()
+	if rs.Constants != nil {
+		strs = rs.Constants.Strings()
+	}
 	for _, rh := range rs.Rules {
 		c := conditionCost(rs.Instructions, rh.ConditionOff, rh.ConditionLen, loopBound)
 		if c > worst {
@@ -47,10 +50,14 @@ func (rs *CompiledRuleset) WorstCaseCost(loopBound int) (int, string) {
 // condition byte range, multiplying by loopBound inside quantifier/aggregate
 // loops (nested loops compound). It saturates at maxCost.
 func conditionCost(instrs []byte, off, length uint32, loopBound int) int {
-	end := off + length
-	if end > uint32(len(instrs)) {
-		end = uint32(len(instrs))
+	if uint64(off) >= uint64(len(instrs)) {
+		return 0
 	}
+	end64 := uint64(off) + uint64(length)
+	if end64 > uint64(len(instrs)) {
+		end64 = uint64(len(instrs))
+	}
+	end := uint32(end64)
 	cost := 0
 	mult := 1
 	for ip := off; ip+InstrSize <= end; ip += InstrSize {

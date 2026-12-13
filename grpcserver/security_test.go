@@ -2,12 +2,15 @@ package grpcserver
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -67,5 +70,37 @@ func TestUnaryRecoveryInterceptorConvertsPanic(t *testing.T) {
 	})
 	if status.Code(err) != codes.Internal {
 		t.Fatalf("expected Internal, got %v", err)
+	}
+}
+
+func TestClientIdentityStripsEphemeralPortAndBoundsBuckets(t *testing.T) {
+	ctx1 := peer.NewContext(context.Background(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 41001},
+	})
+	ctx2 := peer.NewContext(context.Background(), &peer.Peer{
+		Addr: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 41002},
+	})
+	if id1, id2 := ClientIdentity(ctx1), ClientIdentity(ctx2); id1 != "peer:192.0.2.10" || id1 != id2 {
+		t.Fatalf("unexpected peer identities: %q vs %q", id1, id2)
+	}
+
+	limiter := NewRateLimiter(60, 1)
+	now := time.Now().UTC()
+	if err := limiter.allow(ctx1, now); err != nil {
+		t.Fatalf("first peer request should pass: %v", err)
+	}
+	if err := limiter.allow(ctx2, now); status.Code(err) != codes.ResourceExhausted {
+		t.Fatalf("second connection from same IP should share bucket, got %v", err)
+	}
+
+	for i := 0; i < maxRateLimiterBuckets+50; i++ {
+		sprayCtx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("authorization", fmt.Sprintf("Bearer spray-%d", i)))
+		_ = limiter.allow(sprayCtx, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	limiter.mu.Lock()
+	bucketCount := len(limiter.buckets)
+	limiter.mu.Unlock()
+	if bucketCount > maxRateLimiterBuckets {
+		t.Fatalf("bucket map exceeded cap: got %d > %d", bucketCount, maxRateLimiterBuckets)
 	}
 }

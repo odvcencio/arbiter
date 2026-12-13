@@ -75,10 +75,14 @@ func EvaluateFile(path string, req Request) (Decision, error) {
 }
 
 func hasAllowMatch(matched []vm.MatchedRule) bool {
+	allowed := false
 	for _, match := range matched {
+		if strings.EqualFold(match.Action, "Deny") {
+			return false
+		}
 		if strings.EqualFold(match.Action, "Allow") {
-			return true
+			allowed = true
 		}
 	}
-	return false
+	return allowed
 }

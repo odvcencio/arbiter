@@ -345,3 +345,34 @@ func newFactSourceTestServer(t *testing.T, body string) *httptest.Server {
 		_, _ = w.Write([]byte(body))
 	}))
 }
+
+func TestJSONLRejectsOversizedLineInsteadOfTruncating(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "huge.jsonl")
+	hugeVal := strings.Repeat("x", 11*1024*1024)
+	content := "{\"type\":\"Lead\",\"key\":\"k1\",\"v\":1}\n{\"type\":\"Lead\",\"key\":\"k2\",\"big\":\"" + hugeVal + "\"}\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil || !strings.Contains(err.Error(), "jsonl scan") {
+		t.Fatalf("expected jsonl scan error on oversized line, got: %v", err)
+	}
+}
+
+func TestResolveLoaderPrefersLongestSchemeDeterministically(t *testing.T) {
+	Register("test://", LoaderFunc(func(string) ([]Fact, error) {
+		return []Fact{{Type: "Short", Key: "short"}}, nil
+	}))
+	Register("test://sub/", LoaderFunc(func(string) ([]Fact, error) {
+		return []Fact{{Type: "Long", Key: "long"}}, nil
+	}))
+	for i := 0; i < 20; i++ {
+		facts, err := Load("test://sub/items")
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if len(facts) != 1 || facts[0].Type != "Long" {
+			t.Fatalf("iteration %d: got %+v, want Long scheme", i, facts)
+		}
+	}
+}

@@ -55,12 +55,43 @@ func newModuleResolver(root string) *moduleResolver {
 // Resolve maps an import path like "fraud/scoring" to its .arb file under
 // the project root. Implements the IncludeResolver interface shape.
 func (r *moduleResolver) Resolve(importPath, basePath string) ([]byte, string, error) {
-	resolved := filepath.Join(r.root, filepath.FromSlash(importPath)+".arb")
+	relSlash := filepath.FromSlash(importPath)
+	if strings.TrimSpace(importPath) == "" || filepath.IsAbs(importPath) || filepath.IsAbs(relSlash) {
+		return nil, "", fmt.Errorf("cannot resolve import %q: invalid import path", importPath)
+	}
+	absRoot, err := filepath.Abs(r.root)
+	if err != nil {
+		return nil, "", fmt.Errorf("cannot resolve import %q: %w", importPath, err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	resolved := filepath.Clean(filepath.Join(absRoot, relSlash+".arb"))
+	if err := checkWithinRoot(absRoot, resolved); err != nil {
+		return nil, "", fmt.Errorf("cannot resolve import %q: %w", importPath, err)
+	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		if realResolved, err := filepath.EvalSymlinks(resolved); err == nil {
+			if err := checkWithinRoot(realRoot, realResolved); err != nil {
+				return nil, "", fmt.Errorf("cannot resolve import %q: %w", importPath, err)
+			}
+		} else if realParent, err := filepath.EvalSymlinks(filepath.Dir(resolved)); err == nil {
+			if err := checkWithinRoot(realRoot, realParent); err != nil {
+				return nil, "", fmt.Errorf("cannot resolve import %q: %w", importPath, err)
+			}
+		}
+	}
 	source, err := os.ReadFile(resolved)
 	if err != nil {
 		return nil, "", fmt.Errorf("cannot resolve import %q: %w", importPath, err)
 	}
 	return source, resolved, nil
+}
+
+func checkWithinRoot(root, candidate string) error {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path escapes base directory")
+	}
+	return nil
 }
 
 // moduleTree holds the resolved import graph for a root program.
@@ -87,6 +118,9 @@ func loadModuleTree(rootProg *ir.Program, rootPath string, resolver IncludeResol
 
 	// stack tracks file paths currently being processed (cycle detection).
 	stack := make(map[string]bool)
+	if rootPath != "" {
+		stack[filepath.Clean(rootPath)] = true
+	}
 
 	// nsToPath tracks namespace → import path for collision detection.
 	nsToPath := make(map[string]string)
@@ -107,11 +141,12 @@ func (t *moduleTree) resolve(imports []ir.Import, fromPath string, seen map[stri
 			namespace = parts[len(parts)-1]
 		}
 
-		// Resolve file path.
-		_, resolvedPath, err := t.resolver.Resolve(imp.Path, filepath.Dir(fromPath))
+		// Resolve file path and source bytes.
+		source, resolvedPath, err := t.resolver.Resolve(imp.Path, filepath.Dir(fromPath))
 		if err != nil {
 			return fmt.Errorf("import %q from %s: %w", imp.Path, fromPath, err)
 		}
+		resolvedPath = filepath.Clean(resolvedPath)
 
 		// Diamond dedup: already resolved via a different import chain.
 		if existingNS, ok := seen[resolvedPath]; ok {
@@ -135,10 +170,12 @@ func (t *moduleTree) resolve(imports []ir.Import, fromPath string, seen map[stri
 
 		stack[resolvedPath] = true
 
-		// Parse and lower the imported module.
-		source, err := os.ReadFile(resolvedPath)
-		if err != nil {
-			return fmt.Errorf("read import %q: %w", imp.Path, err)
+		// Parse and lower the imported module using resolver-supplied bytes when provided.
+		if source == nil {
+			source, err = os.ReadFile(resolvedPath)
+			if err != nil {
+				return fmt.Errorf("read import %q: %w", imp.Path, err)
+			}
 		}
 		parsed, err := ParseSource(source)
 		if err != nil {

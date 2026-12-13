@@ -1,12 +1,12 @@
 # arbiter
 
-## What's new in v1.17.0
+## What's new in v1.18.0
 
-- **Compiler, parser & JSON loader speedups**: Cached `*gotreesitter.ParserPool`, single-pass `CheckSourceCoverageStrict` + `LowerChecked`, lazy IR/pool maps, and typed structs in `compiler/jsonloader.go` cut 10K-rule compile memory from `77.9 MB -> 37.5 MB` (`-52%`) and allocations from `1.02M -> 660K` (`-35%`), while bundle compile drops from `6.45 ms -> 4.25 ms` (`-34%`).
-- **O(1) slots, `EvalInto`, & lazy table hash indexes**: Added `vm.SlotDataContext`, `EvalInto` / `EvalGovernedInto` reusable result APIs (`40 B/op`, `2 allocs/op`), pre-split dotted paths on `vm.StringPool`, and lazy column + equality indexes on `CompiledTable` (`634 ns` for 100-row lookups) without breaking `ARB1` wire compatibility.
-- **Validation, CLI, LSP & formatter UX**: Added Levenshtein `"did you mean ...?"` suggestions, CLI `--help`/`--version` and source-context `^` caret diagnostics, LSP `template`/`table` hover + `active_from`/`input from`/`lookup` completions, plus safety fixes for decimal `*`/`/`, flag reloads, dotted nesting, and expert `SyncFacts`.
+- **Durable continuous arbiters & HA PostgreSQL storage**: Added atomic `arbiter-runtime --checkpoint <dir>` crash recovery (`Session.ExportState`/`ImportState`, `workflow_checkpoint.json`), multi-replica PostgreSQL bundle and override persistence with `LISTEN`/`NOTIFY` watch sync (`arbiter serve --postgres-dsn`), and hardened Kubernetes defaults in `deploy/k8s.yaml`.
+- **In-process CorkscrewDB memory, faster `per_fact`, and static conflict checks**: Added the nested `contrib/corkscrew` capability module (in-process + gRPC over CorkscrewDB and its bundled pure-Go Omni-563K embedder), cut `evalPerFact` allocations ~9x via `singleFactDataContext`, and wired static contradiction/conflict/shadowing checks (`analyze.go`) plus 360 differential property tests (`conformance/differential_test.go`).
+- **Multi-module LSP, async Python SDK, and five-pass hardening**: Added cross-module definitions/references/rename, `workspace/symbol`, `inlayHint`, and dead-code quick fixes in `cmd/arbiter-lsp`; added `AsyncArbiterClient`/`AsyncControlClient`/`AsyncAgentClient`/`AsyncRuntimeClient` + `pytest` and Node `node:test` SDK suites; and fixed security, traversal, arithmetic, lifecycle, and WASM bugs across the runtime.
 
-See the [v1.17.0 changelog](CHANGELOG.md#1170--2026-12-13) for the full release notes.
+See the [v1.18.0 changelog](CHANGELOG.md#1180--2026-12-13) for the full release notes.
 
 ---
 
@@ -1472,27 +1472,29 @@ expert rule EmitDetermination priority 90 {
 
 ## Status
 
-**v1.17.0** — language contract frozen, compiler and VM tuned, full IDE and WASM/SDK experience.
+**v1.18.0** — hardened runtime, multi-replica storage, durable workflows, multi-module LSP, and SDK parity.
 
 What you can rely on:
 
 - Sub-microsecond rule evaluation (`217.8 ns` scalar eval, `465.5 ns` nested doc eval, `269.1 ns` / `40 B` via `EvalInto`, `981 µs` / `541 B` across 5K rules)
+- Zero-allocation `per_fact` overlay (`~3.4–3.9x` faster, `~9–9.5x` fewer allocations in `BenchmarkSessionPerFact`)
 - Pooled parser, single-pass strict source coverage, `O(1)` variable slot binding (`SlotDataContext`), and lazy hash-indexed table lookups (`634 ns` on 100-row tables)
-- CLI ergonomics (`--help`, `--version`, `^` source-caret error snippets, `"did you mean ...?"` validation suggestions)
-- Module system with namespaced imports and `arbiter.toml` manifests
+- Durable continuous arbiter checkpoints (`arbiter-runtime --checkpoint`) and PostgreSQL `LISTEN`/`NOTIFY` multi-replica control-plane sync (`arbiter serve --postgres-dsn`)
+- CLI ergonomics (`--help`, `--version`, `^` source-caret error snippets, `"did you mean ...?"` validation suggestions) and static contradiction/conflict/coverage checks (`analyze.go`)
+- Module system with namespaced imports, path-contained schema bindings, and `arbiter.toml` manifests
 - Typed declaration family: `input`, `feature`, `fact`, `outcome`, `table`, `template`
 - Compile-time input schema validation (`input`, `--proto`, `--go`), action param type checking, regex pre-compilation
 - Lookup tables (`table` + `lookup`) for data-driven decisions without rule explosion
 - Rule tagging with selective evaluation (`WithTags`) and compiled `.arbrules` artifacts
-- Feature flags, strategies, exact-one selection, forward-chaining expert inference, continuous arbiters
+- Feature flags, strategies, exact-one selection, forward-chaining expert inference, continuous arbiters, and optional in-process semantic retrieval (`contrib/corkscrew` with embedded CorkscrewDB + Omni-563K)
 - Governance primitives: segments, rollouts, kill switches, prerequisites, arbitraces
 - Exact decimal arithmetic, 19 unit dimensions (85+ symbols), and deterministic `integer` numeric profile
 - Deterministic `gameai` runtime (parser-free bundle loading, utility scoring, cooldowns, decision traces)
 - gRPC server and `arbiter-agent` sidecar with Prometheus metrics, structured logging (`slog`), OpenTelemetry traces
-- Full LSP: diagnostics, completions, hover, go-to-def, references, rename, symbols, formatting, semantic highlighting, code actions, multi-file diagnostics
-- `.test.arb` test framework, decision diff, audit replay
+- Multi-module LSP: diagnostics, completions, hover, inlay hints, cross-module definition/references/rename, workspace symbols, formatting, semantic highlighting, dead-code quick fixes
+- `.test.arb` test framework, differential property suites, decision diff, audit replay
 - Binary bundles with obfuscation and Ed25519 signing
-- Zero-dependency WASM target (standard Go & TinyGo) and TypeScript (in-process WASM), Python, Rust SDKs
+- Zero-dependency WASM target (standard Go & TinyGo) plus TypeScript (in-process WASM), Python (sync & `grpc.aio` async), and Rust SDKs
 
 What is evolving:
 

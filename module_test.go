@@ -1,6 +1,7 @@
 package arbiter
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -559,5 +560,60 @@ rule Main { when { true } then OK {} }
 	}
 	if !found {
 		t.Fatal("expected rule named fs.FraudCheck from aliased import")
+	}
+}
+
+func TestModuleImportRejectsTraversal(t *testing.T) {
+	outer := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outer, "secret.arb"), []byte(`rule Secret { when { true } then Allow {} }`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	proj := filepath.Join(outer, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(proj, "arbiter.toml"), []byte("[project]\nname = \"p\"\nversion = \"0.1.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	main := writeModuleFile(t, proj, "main.arb", `import "../secret"
+rule Main { when { true } then OK {} }
+`)
+	if _, err := CompileFullFile(main); err == nil || !strings.Contains(err.Error(), "escapes") {
+		t.Fatalf("expected traversal import error, got: %v", err)
+	}
+}
+
+type memIncludeResolver map[string][]byte
+
+func (m memIncludeResolver) Resolve(importPath, _ string) ([]byte, string, error) {
+	src, ok := m[importPath]
+	if !ok {
+		return nil, "", fmt.Errorf("missing virtual import %q", importPath)
+	}
+	return src, "virtual://" + importPath + ".arb", nil
+}
+
+func TestModuleImportSupportsInMemoryResolver(t *testing.T) {
+	dir := t.TempDir()
+	mainPath := filepath.Join(dir, "main.arb")
+	resolver := memIncludeResolver{
+		"mod/scoring": []byte(`rule FraudCheck { when { tx.amount > 100 } then Flagged {} }`),
+	}
+	res, err := CompileFileSource(mainPath, []byte(`import "mod/scoring"
+rule Main { when { true } then OK {} }
+`), WithResolver(resolver))
+	if err != nil {
+		t.Fatalf("CompileFileSource with virtual resolver: %v", err)
+	}
+	ev := vm.NewEvaluator(res.Ruleset, vm.NewStringPool(res.Ruleset.Constants.Strings()))
+	found := false
+	for _, r := range res.Ruleset.Rules {
+		if ev.String(r.NameIdx) == "scoring.FraudCheck" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("expected rule scoring.FraudCheck from in-memory resolver")
 	}
 }

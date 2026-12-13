@@ -137,13 +137,13 @@ func compileAllFromSource(source []byte) (*arbiter.Program, *flags.Flags, *exper
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	var flagSet *flags.Flags
-	if f, ferr := flags.LoadParsed(parsed, full); ferr == nil {
-		flagSet = f
+	flagSet, err := flags.LoadParsed(parsed, full)
+	if err != nil {
+		return nil, nil, nil, err
 	}
-	var ep *expert.Program
-	if compiledExpert, eerr := expert.CompileParsed(parsed, full); eerr == nil {
-		ep = compiledExpert
+	ep, err := expert.CompileParsed(parsed, full)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	return prog, flagSet, ep, nil
 }
@@ -167,10 +167,14 @@ func checkPolicy(_ js.Value, args []js.Value) any {
 	if err != nil {
 		return jsValue(map[string]any{"ok": false, "error": err.Error()})
 	}
-	flagCount := 0
-	if f, ferr := flags.LoadParsed(parsed, full); ferr == nil {
-		flagCount = f.Count()
+	flagSet, err := flags.LoadParsed(parsed, full)
+	if err != nil {
+		return jsValue(map[string]any{"ok": false, "error": err.Error()})
 	}
+	if _, err := expert.CompileParsed(parsed, full); err != nil {
+		return jsValue(map[string]any{"ok": false, "error": err.Error()})
+	}
+	flagCount := flagSet.Count()
 	warnings := make([]map[string]any, len(prog.Warnings))
 	for i, w := range prog.Warnings {
 		warnings[i] = map[string]any{
@@ -1250,7 +1254,15 @@ func awaitJS(ctx context.Context, fn js.Value, args ...any) (res js.Value, err e
 	}
 	ch := make(chan outcome, 1)
 	var onResolve, onReject js.Func
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			onResolve.Release()
+			onReject.Release()
+		})
+	}
 	onResolve = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		defer release()
 		var val js.Value
 		if len(args) > 0 {
 			val = args[0]
@@ -1264,6 +1276,7 @@ func awaitJS(ctx context.Context, fn js.Value, args ...any) (res js.Value, err e
 		return nil
 	})
 	onReject = js.FuncOf(func(_ js.Value, args []js.Value) any {
+		defer release()
 		msg := "js promise rejected"
 		if len(args) > 0 && !args[0].IsUndefined() && !args[0].IsNull() {
 			if args[0].Type() == js.TypeObject && !args[0].Get("message").IsUndefined() {
@@ -1278,14 +1291,14 @@ func awaitJS(ctx context.Context, fn js.Value, args ...any) (res js.Value, err e
 		}
 		return nil
 	})
-	defer onResolve.Release()
-	defer onReject.Release()
 
 	res.Call("then", onResolve, onReject)
 	select {
 	case out := <-ch:
 		return out.val, out.err
 	case <-ctx.Done():
+		// Wait for promise settlement or leave callbacks alive until GC rather than
+		// releasing them prematurely if the promise resolves/rejects later.
 		return js.Undefined(), ctx.Err()
 	}
 }

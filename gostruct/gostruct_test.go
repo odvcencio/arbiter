@@ -85,3 +85,10 @@ func TestFromGoSourceUnknownType(t *testing.T) {
 		t.Fatal("want error for type absent from source")
 	}
 }
+
+func TestFromGoSourceMalformedTypeDoesNotPanic(t *testing.T) {
+	bad := []byte("package p\n\ntype Bad struct {\n\tPtr *\n\tSlice []\n}\n")
+	if _, err := FromGoSource(bad, "Bad"); err != nil {
+		t.Fatalf("unexpected error on malformed struct fields: %v", err)
+	}
+}

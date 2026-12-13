@@ -47,6 +47,9 @@ func Sign(bundleData []byte, privateKey ed25519.PrivateKey) ([]byte, error) {
 // data (everything before the trailer). Returns an error if the trailer is
 // missing or the signature does not verify.
 func Verify(signedData []byte, publicKey ed25519.PublicKey) ([]byte, error) {
+	if len(publicKey) != ed25519.PublicKeySize {
+		return nil, fmt.Errorf("invalid public key size %d", len(publicKey))
+	}
 	if len(signedData) < signTrailerSize {
 		return nil, errors.New("data too short to contain signature trailer")
 	}

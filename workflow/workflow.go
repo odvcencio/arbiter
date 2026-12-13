@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unsafe"
 
 	arbiter "m31labs.dev/arbiter"
 	"m31labs.dev/arbiter/expert"
@@ -568,7 +569,10 @@ func outcomeFactKey(source string, outcome expert.Outcome) string {
 	if id := scalarString(outcome.Params["id"]); id != "" {
 		return id
 	}
-	payload, _ := json.Marshal(outcome.Params)
+	payload, err := json.Marshal(outcome.Params)
+	if err != nil {
+		payload = []byte(fmt.Sprintf("%#v", outcome.Params))
+	}
 	sum := sha256.Sum256(append(append([]byte(source+":"+outcome.Name+":"), payload...), []byte(outcome.Rule)...))
 	return hex.EncodeToString(sum[:12])
 }
@@ -623,10 +627,15 @@ func cloneAnyValue(v any) any {
 	if v == nil {
 		return nil
 	}
-	return cloneReflectValue(reflect.ValueOf(v)).Interface()
+	return cloneReflectValue(reflect.ValueOf(v), make(map[reflectVisitKey]reflect.Value)).Interface()
 }
 
-func cloneReflectValue(v reflect.Value) reflect.Value {
+type reflectVisitKey struct {
+	ptr unsafe.Pointer
+	typ reflect.Type
+}
+
+func cloneReflectValue(v reflect.Value, visited map[reflectVisitKey]reflect.Value) reflect.Value {
 	if !v.IsValid() {
 		return reflect.Value{}
 	}
@@ -635,7 +644,7 @@ func cloneReflectValue(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return reflect.Zero(v.Type())
 		}
-		cloned := cloneReflectValue(v.Elem())
+		cloned := cloneReflectValue(v.Elem(), visited)
 		out := reflect.New(v.Type()).Elem()
 		out.Set(cloned)
 		return out
@@ -643,33 +652,52 @@ func cloneReflectValue(v reflect.Value) reflect.Value {
 		if v.IsNil() {
 			return reflect.Zero(v.Type())
 		}
+		key := reflectVisitKey{ptr: v.UnsafePointer(), typ: v.Type()}
+		if existing, ok := visited[key]; ok {
+			return existing
+		}
 		out := reflect.MakeMapWithSize(v.Type(), v.Len())
+		visited[key] = out
 		iter := v.MapRange()
 		for iter.Next() {
-			out.SetMapIndex(iter.Key(), cloneReflectValue(iter.Value()))
+			out.SetMapIndex(iter.Key(), cloneReflectValue(iter.Value(), visited))
 		}
 		return out
 	case reflect.Slice:
 		if v.IsNil() {
 			return reflect.Zero(v.Type())
 		}
+		key := reflectVisitKey{ptr: v.UnsafePointer(), typ: v.Type()}
+		if v.Len() > 0 {
+			if existing, ok := visited[key]; ok {
+				return existing
+			}
+		}
 		out := reflect.MakeSlice(v.Type(), v.Len(), v.Len())
+		if v.Len() > 0 {
+			visited[key] = out
+		}
 		for i := 0; i < v.Len(); i++ {
-			out.Index(i).Set(cloneReflectValue(v.Index(i)))
+			out.Index(i).Set(cloneReflectValue(v.Index(i), visited))
 		}
 		return out
 	case reflect.Array:
 		out := reflect.New(v.Type()).Elem()
 		for i := 0; i < v.Len(); i++ {
-			out.Index(i).Set(cloneReflectValue(v.Index(i)))
+			out.Index(i).Set(cloneReflectValue(v.Index(i), visited))
 		}
 		return out
 	case reflect.Pointer:
 		if v.IsNil() {
 			return reflect.Zero(v.Type())
 		}
+		key := reflectVisitKey{ptr: v.UnsafePointer(), typ: v.Type()}
+		if existing, ok := visited[key]; ok {
+			return existing
+		}
 		out := reflect.New(v.Elem().Type())
-		out.Elem().Set(cloneReflectValue(v.Elem()))
+		visited[key] = out
+		out.Elem().Set(cloneReflectValue(v.Elem(), visited))
 		return out
 	default:
 		return v

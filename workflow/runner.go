@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,6 +70,7 @@ type RunnerOptions struct {
 	MaxBackoff               time.Duration
 	SourceAttempts           int
 	MaxConcurrentSourceLoads int
+	CheckpointDir            string
 	DeliveryLog              string
 	MaxConcurrentDeliveries  int
 	MaxPendingDeliveries     int
@@ -155,6 +157,7 @@ type Runner struct {
 	maxPendingDeliveries     int
 	nextID                   uint64
 	stdout                   io.Writer
+	checkpointDir            string
 	deliveryLog              string
 	logMu                    sync.Mutex
 	auditSinks               map[string]*audit.JSONLSink
@@ -242,6 +245,7 @@ func NewRunner(w *Workflow, opts RunnerOptions) (*Runner, error) {
 		maxConcurrentDeliveries:  opts.MaxConcurrentDeliveries,
 		maxPendingDeliveries:     opts.MaxPendingDeliveries,
 		stdout:                   opts.Stdout,
+		checkpointDir:            strings.TrimSpace(opts.CheckpointDir),
 		deliveryLog:              opts.DeliveryLog,
 		auditSinks:               make(map[string]*audit.JSONLSink),
 	}
@@ -258,6 +262,9 @@ func NewRunner(w *Workflow, opts RunnerOptions) (*Runner, error) {
 		return nil, err
 	}
 	if err := r.restorePending(); err != nil {
+		return nil, err
+	}
+	if err := r.restoreCheckpoint(); err != nil {
 		return nil, err
 	}
 	r.refreshSinkPendingCounts()
@@ -367,7 +374,28 @@ func (r *Runner) Reload(next *Workflow) error {
 	r.sinks = nextSinks
 	r.refreshSinkPendingCounts()
 	r.syncArbiterEnvelopesLocked()
-	return nil
+	r.closeRemovedAuditSinks(nextSinks)
+	return r.saveCheckpointLocked()
+}
+
+func (r *Runner) closeRemovedAuditSinks(activeSinks map[string]*sinkState) {
+	activeTargets := make(map[string]struct{}, len(activeSinks))
+	for _, state := range activeSinks {
+		if state != nil && state.Kind == string(arbiter.ArbiterHandlerAudit) && state.Target != "" {
+			activeTargets[state.Target] = struct{}{}
+		}
+	}
+	r.auditMu.Lock()
+	defer r.auditMu.Unlock()
+	for target, sink := range r.auditSinks {
+		if _, keep := activeTargets[target]; keep {
+			continue
+		}
+		if sink != nil {
+			_ = sink.Close()
+		}
+		delete(r.auditSinks, target)
+	}
 }
 
 // Close releases any cached audit sinks.
@@ -383,11 +411,16 @@ func (r *Runner) Close() error {
 }
 
 func (r *Runner) closeLocked() error {
+	r.auditMu.Lock()
+	defer r.auditMu.Unlock()
 	var firstErr error
 	for target, sink := range r.auditSinks {
-		if err := sink.Close(); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("close audit sink %s: %w", target, err)
+		if sink != nil {
+			if err := sink.Close(); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("close audit sink %s: %w", target, err)
+			}
 		}
+		delete(r.auditSinks, target)
 	}
 	return firstErr
 }
@@ -425,6 +458,9 @@ func (r *Runner) Tick(ctx context.Context) (TickResult, error) {
 	sinks := r.sinkStatesLocked()
 	r.mu.Unlock()
 	if err != nil {
+		return TickResult{}, err
+	}
+	if err := r.saveCheckpoint(); err != nil {
 		return TickResult{}, err
 	}
 

@@ -1771,3 +1771,71 @@ expert rule QualifyLead per_fact {
 		t.Fatalf("unexpected delivered tiers: %+v", delivered)
 	}
 }
+
+func TestDeliveryBackoffAvoidsOverflowOnLargeAttempt(t *testing.T) {
+	if got := deliveryBackoff(1000, time.Second, time.Minute); got != time.Minute {
+		t.Fatalf("deliveryBackoff(1000, 1s, 1m) = %v, want 1m", got)
+	}
+	if got := deliveryBackoff(1, 500*time.Millisecond, time.Minute); got != 500*time.Millisecond {
+		t.Fatalf("deliveryBackoff(1, 500ms, 1m) = %v, want 500ms", got)
+	}
+	if got := deliveryBackoff(100, time.Millisecond, time.Hour); got != time.Hour {
+		t.Fatalf("deliveryBackoff(100, 1ms, 1h) = %v, want 1h", got)
+	}
+}
+
+func TestApplyWorkerExecutionPreservesDistinctKeys(t *testing.T) {
+	src := []byte(`
+fact Lead { score: number }
+outcome Qualified { key: string }
+fact Receipt { status: string }
+worker notify {
+	input Qualified
+	output Receipt
+	webhook https://hooks.internal/notify
+}
+arbiter sales {
+	poll 1s
+	source https://feed.internal/leads
+	source worker://notify
+	on Qualified worker notify
+}
+expert rule Qualify per_fact {
+	when { any l in facts.Lead { l.score >= 50 } }
+	then emit Qualified { key: l.key }
+}
+`)
+	wf, err := Compile(src, Options{})
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	r, err := NewRunner(wf, RunnerOptions{
+		WorkerHandlers: map[arbiter.ArbiterHandlerKind]WorkerHandler{
+			arbiter.ArbiterHandlerWebhook: WorkerHandlerFunc(func(_ context.Context, inv WorkerInvocation) (WorkerExecution, error) {
+				return WorkerExecution{}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	worker := arbiter.WorkerDeclaration{
+		Name:       "notify",
+		OutputKind: arbiter.WorkerOutputFact,
+		Output:     "Receipt",
+	}
+	if err := r.applyWorkerExecution("sales", worker, WorkerExecution{
+		Facts: []expert.Fact{{Key: "k1", Fields: map[string]any{"status": "ok"}}},
+	}); err != nil {
+		t.Fatalf("applyWorkerExecution k1: %v", err)
+	}
+	if err := r.applyWorkerExecution("sales", worker, WorkerExecution{
+		Facts: []expert.Fact{{Key: "k2", Fields: map[string]any{"status": "ok"}}},
+	}); err != nil {
+		t.Fatalf("applyWorkerExecution k2: %v", err)
+	}
+	states := r.SourceStates()
+	if got := states["worker://notify"].FactCount; got != 2 {
+		t.Fatalf("worker fact count = %d, want 2 (distinct keys preserved)", got)
+	}
+}

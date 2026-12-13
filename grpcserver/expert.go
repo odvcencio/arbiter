@@ -38,6 +38,7 @@ func (s *Server) StartSession(ctx context.Context, req *arbiterv1.StartSessionRe
 	if err != nil {
 		return nil, status.Errorf(codes.ResourceExhausted, "start session: %v", err)
 	}
+	handle.BundleName = bundle.Name
 	activeSessions.WithLabelValues(bundle.Name).Inc()
 	s.logger.Info("expert session started",
 		observability.KeyBundleName, bundle.Name,
@@ -51,7 +52,7 @@ func (s *Server) StartSession(ctx context.Context, req *arbiterv1.StartSessionRe
 
 // RunSession advances an expert session until quiescence or a guardrail.
 func (s *Server) RunSession(ctx context.Context, req *arbiterv1.RunSessionRequest) (*arbiterv1.RunSessionResponse, error) {
-	handle, err := s.lockSession(req.GetSessionId())
+	handle, err := s.lockSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +77,7 @@ func (s *Server) RunSession(ctx context.Context, req *arbiterv1.RunSessionReques
 	expertMutationsTotal.WithLabelValues(bundleName).Add(float64(delta.Mutations))
 	evalTotal.WithLabelValues(bundleName, "expert", "ok").Inc()
 
-	_ = s.audit.WriteDecision(ctx, audit.DecisionEvent{
+	s.writeAudit(ctx, audit.DecisionEvent{
 		Timestamp: time.Now().UTC(),
 		RequestID: req.GetRequestId(),
 		BundleID:  handle.BundleID,
@@ -89,8 +90,8 @@ func (s *Server) RunSession(ctx context.Context, req *arbiterv1.RunSessionReques
 }
 
 // AssertFacts inserts or updates facts in an expert session.
-func (s *Server) AssertFacts(_ context.Context, req *arbiterv1.AssertFactsRequest) (*arbiterv1.AssertFactsResponse, error) {
-	handle, err := s.lockSession(req.GetSessionId())
+func (s *Server) AssertFacts(ctx context.Context, req *arbiterv1.AssertFactsRequest) (*arbiterv1.AssertFactsResponse, error) {
+	handle, err := s.lockSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -108,8 +109,8 @@ func (s *Server) AssertFacts(_ context.Context, req *arbiterv1.AssertFactsReques
 }
 
 // RetractFacts removes facts from an expert session.
-func (s *Server) RetractFacts(_ context.Context, req *arbiterv1.RetractFactsRequest) (*arbiterv1.RetractFactsResponse, error) {
-	handle, err := s.lockSession(req.GetSessionId())
+func (s *Server) RetractFacts(ctx context.Context, req *arbiterv1.RetractFactsRequest) (*arbiterv1.RetractFactsResponse, error) {
+	handle, err := s.lockSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -123,8 +124,8 @@ func (s *Server) RetractFacts(_ context.Context, req *arbiterv1.RetractFactsRequ
 }
 
 // GetSessionArbitrace returns the current expert session state.
-func (s *Server) GetSessionArbitrace(_ context.Context, req *arbiterv1.GetSessionArbitraceRequest) (*arbiterv1.GetSessionArbitraceResponse, error) {
-	handle, err := s.lockSession(req.GetSessionId())
+func (s *Server) GetSessionArbitrace(ctx context.Context, req *arbiterv1.GetSessionArbitraceRequest) (*arbiterv1.GetSessionArbitraceResponse, error) {
+	handle, err := s.lockSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
@@ -137,22 +138,32 @@ func (s *Server) GetSessionArbitrace(_ context.Context, req *arbiterv1.GetSessio
 }
 
 // CloseSession deterministically disposes of a live expert session.
-func (s *Server) CloseSession(_ context.Context, req *arbiterv1.CloseSessionRequest) (*arbiterv1.CloseSessionResponse, error) {
-	handle, err := s.lockSession(req.GetSessionId())
+func (s *Server) CloseSession(ctx context.Context, req *arbiterv1.CloseSessionRequest) (*arbiterv1.CloseSessionResponse, error) {
+	handle, err := s.lockSession(ctx, req.GetSessionId())
 	if err != nil {
 		return nil, err
 	}
 	defer handle.mu.Unlock()
-	bundleName := handle.BundleID
-	if b, ok := s.registry.Get(handle.BundleID); ok {
-		bundleName = b.Name
+	bundleName := sessionMetricBundleName(handle, s.registry)
+	if s.sessions.Close(handle) {
+		activeSessions.WithLabelValues(bundleName).Dec()
 	}
-	s.sessions.Close(handle)
-	activeSessions.WithLabelValues(bundleName).Dec()
 	s.logger.Info("expert session closed",
 		observability.KeyBundleID, handle.BundleID,
 		"session_id", handle.ID)
 	return &arbiterv1.CloseSessionResponse{}, nil
+}
+
+func sessionMetricBundleName(handle *ExpertSession, registry *Registry) string {
+	if handle.BundleName != "" {
+		return handle.BundleName
+	}
+	if registry != nil {
+		if b, ok := registry.Get(handle.BundleID); ok && b.Name != "" {
+			return b.Name
+		}
+	}
+	return handle.BundleID
 }
 
 func (s *Server) session(id string) (*ExpertSession, error) {
@@ -163,10 +174,13 @@ func (s *Server) session(id string) (*ExpertSession, error) {
 	return handle, nil
 }
 
-func (s *Server) lockSession(id string) (*ExpertSession, error) {
+func (s *Server) lockSession(ctx context.Context, id string) (*ExpertSession, error) {
 	handle, err := s.session(id)
 	if err != nil {
 		return nil, err
+	}
+	if handle.Owner != ClientIdentity(ctx) {
+		return nil, status.Errorf(codes.NotFound, "session %q not found", id)
 	}
 	handle.mu.Lock()
 	if handle.closed.Load() {

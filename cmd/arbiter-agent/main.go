@@ -19,7 +19,9 @@ import (
 	"m31labs.dev/arbiter/grpcserver"
 	"m31labs.dev/arbiter/internal/grpcutil"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
 )
 
 type bundleNamesFlag struct {
@@ -140,6 +142,7 @@ func main() {
 
 	unaryInterceptors := []grpc.UnaryServerInterceptor{
 		grpcserver.UnaryRecoveryInterceptor(nil),
+		agentReadOnlyUnaryInterceptor(),
 	}
 	streamInterceptors := []grpc.StreamServerInterceptor{
 		grpcserver.StreamRecoveryInterceptor(nil),
@@ -253,6 +256,22 @@ func envOrBool(key string, fallback bool) bool {
 		return false
 	default:
 		return fallback
+	}
+}
+
+func agentReadOnlyUnaryInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		switch info.FullMethod {
+		case arbiterv1.ArbiterService_PublishBundle_FullMethodName,
+			arbiterv1.ArbiterService_ActivateBundle_FullMethodName,
+			arbiterv1.ArbiterService_RollbackBundle_FullMethodName,
+			arbiterv1.ArbiterService_SetRuleOverride_FullMethodName,
+			arbiterv1.ArbiterService_SetFlagOverride_FullMethodName,
+			arbiterv1.ArbiterService_SetFlagRuleOverride_FullMethodName,
+			arbiterv1.ArbiterService_SetStrategyOverride_FullMethodName:
+			return nil, status.Error(codes.PermissionDenied, "sidecar local listener is read-only for control-plane mutations")
+		}
+		return handler(ctx, req)
 	}
 }
 

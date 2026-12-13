@@ -125,6 +125,12 @@ func MarshalObfuscated(rs *bytecode.CompiledRuleset, opts ObfuscateOptions) ([]b
 			rule.HasRolloutSubject = false
 			rule.HasRolloutNamespace = false
 		}
+		if opts.StripPrereqs {
+			rule.PrereqOff = 0
+			rule.PrereqLen = 0
+			rule.ExcludeOff = 0
+			rule.ExcludeLen = 0
+		}
 		writeRuleHeader(&buf, rule)
 	}
 
@@ -389,6 +395,8 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read table count: %w", err)
 	}
+	const maxBundleTableCells = 1_000_000
+	var totalTableCells uint64
 	tables := make([]bytecode.CompiledTable, tableCount)
 	for i := range tableCount {
 		tbl := bytecode.CompiledTable{}
@@ -410,9 +418,20 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 				return nil, fmt.Errorf("read table column: %w", err)
 			}
 		}
-		rowCount, err := d.readCount(max(1, int(colCount)*poolValueSerializedSize))
+		rowSize := int(colCount) * poolValueSerializedSize
+		if colCount == 0 {
+			rowSize = 1
+		}
+		rowCount, err := d.readCount(rowSize)
 		if err != nil {
 			return nil, fmt.Errorf("read table row count: %w", err)
+		}
+		if colCount == 0 && rowCount > 0 {
+			return nil, fmt.Errorf("read table rows: table %q has 0 columns and %d rows", tbl.Name, rowCount)
+		}
+		totalTableCells += uint64(rowCount) * uint64(colCount)
+		if totalTableCells > maxBundleTableCells {
+			return nil, fmt.Errorf("read table rows: total cells %d exceeds maximum %d", totalTableCells, maxBundleTableCells)
 		}
 		tbl.Rows = make([][]intern.PoolValue, rowCount)
 		for j := range rowCount {
@@ -483,7 +502,7 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 		return nil, fmt.Errorf("bundle has %d trailing bytes", d.r.Len())
 	}
 
-	return &bytecode.CompiledRuleset{
+	rs := &bytecode.CompiledRuleset{
 		Constants:    pool,
 		Instructions: instructions,
 		Rules:        rules,
@@ -494,7 +513,68 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 		Tables:       tables,
 		LookupMetas:  lookupMetas,
 		Regexes:      precompileBundleRegexes(instructions, pool),
-	}, nil
+	}
+	if err := validateDecodedRuleset(rs); err != nil {
+		return nil, err
+	}
+	return rs, nil
+}
+
+func checkInstrSpan(label string, off, length uint32, total int) error {
+	if uint64(off)+uint64(length) > uint64(total) {
+		return fmt.Errorf("%s bytecode span [%d:+%d] exceeds instructions length %d", label, off, length, total)
+	}
+	return nil
+}
+
+func checkU16Span(label string, off, length uint16, total int) error {
+	if uint32(off)+uint32(length) > uint32(total) {
+		return fmt.Errorf("%s table span [%d:+%d] exceeds length %d", label, off, length, total)
+	}
+	return nil
+}
+
+func validateDecodedRuleset(rs *bytecode.CompiledRuleset) error {
+	instrLen := len(rs.Instructions)
+	for i, rh := range rs.Rules {
+		if err := checkInstrSpan(fmt.Sprintf("rule[%d]", i), rh.ConditionOff, rh.ConditionLen, instrLen); err != nil {
+			return err
+		}
+		if len(rs.Actions) > 0 && int(rh.ActionIdx) >= len(rs.Actions) {
+			return fmt.Errorf("rule[%d] action index %d out of range (%d)", i, rh.ActionIdx, len(rs.Actions))
+		}
+		if rh.FallbackIdx != 0 && int(rh.FallbackIdx) >= len(rs.Actions) {
+			return fmt.Errorf("rule[%d] fallback index %d out of range (%d)", i, rh.FallbackIdx, len(rs.Actions))
+		}
+		if err := checkU16Span(fmt.Sprintf("rule[%d].prereqs", i), rh.PrereqOff, rh.PrereqLen, len(rs.Prereqs)); err != nil {
+			return err
+		}
+		if err := checkU16Span(fmt.Sprintf("rule[%d].tags", i), rh.TagOff, rh.TagLen, len(rs.Tags)); err != nil {
+			return err
+		}
+		if err := checkU16Span(fmt.Sprintf("rule[%d].excludes", i), rh.ExcludeOff, rh.ExcludeLen, len(rs.Excludes)); err != nil {
+			return err
+		}
+	}
+	for i, act := range rs.Actions {
+		for j, p := range act.Params {
+			if err := checkInstrSpan(fmt.Sprintf("action[%d].param[%d]", i, j), p.ValueOff, p.ValueLen, instrLen); err != nil {
+				return err
+			}
+		}
+	}
+	for i, lm := range rs.LookupMetas {
+		if len(rs.Tables) > 0 && int(lm.TableIdx) >= len(rs.Tables) {
+			return fmt.Errorf("lookup[%d] table index %d out of range (%d)", i, lm.TableIdx, len(rs.Tables))
+		}
+		if err := checkInstrSpan(fmt.Sprintf("lookup[%d].where", i), lm.WhereOff, lm.WhereLen, instrLen); err != nil {
+			return err
+		}
+		if err := checkInstrSpan(fmt.Sprintf("lookup[%d].else", i), lm.ElseOff, lm.ElseLen, instrLen); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func precompileBundleRegexes(instrs []byte, pool *intern.Pool) map[uint16]*regexp.Regexp {
