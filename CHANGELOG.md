@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+## [1.17.0] — 2026-12-13
+
+### Added
+
+- **O(1) slot binding and reusable `EvalInto` APIs.** Added `vm.SlotDataContext`, pre-split dotted path traversal on `vm.StringPool`, `Evaluator.BindSlots` / `VM.BindSlots`, `Evaluator.EvalIntoMatched`, and top-level `EvalInto` / `EvalGovernedInto` (`eval.go`) to evaluate rules into caller-supplied slices without per-call result allocations.
+- **Lazy O(1) table column and equality hash indexes.** Added `CompiledTable.ColumnIndex`, `CompiledTable.EqualityRows`, and cached `LookupMeta` sort/equality-predicate resolution (`bytecode/ruleset.go`, `vm/table_ops.go`), accelerating single-column equality lookups without changing `ARB1` wire compatibility.
+- **Parser pooling and single-pass strict coverage.** Added `ir.LowerChecked` paired with `ir.CheckSourceCoverageStrict` and `gotreesitter.ParserPool` reuse in `sourceunit.go`, eliminating duplicate AST/CST passes during `.arb` compilation.
+- **Validation "did you mean" suggestions.** Added Levenshtein edit-distance (`<= 2`) suggestions in `input.go` and `validate.go` for misspelled input schema paths, strategy segments, lookup tables, and outcome fields.
+- **CLI UX & LSP/Formatter upgrades.** Added `--help`/`-h`/`help`, `arbiter <cmd> --help`, `--version`/`-v`/`version`, and source context snippets with `^` column carets on readable `DiagnosticError` locations in `cmd/arbiter`; added `template` hover/go-to-definition/symbols/completions, `table` hover (columns + row count), and `active_from`/`input from`/`lookup` completions in `cmd/arbiter-lsp`; normalized modern declaration spacing and comment/quoted-pipe handling in `format`.
+
+### Changed
+
+- **Compiler & JSON loader allocations cut sharply.** Made `ir.Program.rebuildIndexes()` and `intern.Pool` index maps lazy (`NewPoolWithCap`), made `lowerer.constNames` and empty `SegmentSet`/`Strategies`/`Workers` maps lazy, and replaced `map[string]any` decoding in `compiler/jsonloader.go` with typed structs (`BenchmarkCompile10KRules`: `77.9 MB -> 37.5 MB`, `1.02M -> 660K` allocs; `BenchmarkArbiterBundleCompileArtifacts`: `6.45 ms -> 4.25 ms`).
+- **VM & governance hot paths.** Inlined hot VM opcodes, cached pooled evaluators/string pools, made `govern.RequestCache` maps and `nestedCtx` lazy, switched `RolloutBucket` to a stack buffer, precompiled bundle regexes in `bundle/wire.Unmarshal`, and replaced JSON marshaling equality checks in `expert/engine` with structural comparison.
+- **Docs & playground refresh.** Updated `SPEC.md`, `docs/language/grammar.ebnf`, `README.md`, `sdks/README.md`, `editors/vscode/arbiter-language/README.md`, and migrated `editors/playground` (`build.sh`, `index.html`) to ES modules wrapping the zero-dependency TypeScript WASM runtime.
+
+### Fixed
+
+- **Decimal `*`/`/` overflow safety.** Replaced `dec.MustParse(fmt.Sprintf("%g", ...))` in `vm/eval_ops.go` with error-checked `floatToDecimal`, preventing panics on scientific-notation floats.
+- **Concurrency, isolation & sync correctness.** Snapshotted `f.segments` under `RLock` in `flags`, added copy-on-write on dotted-key nesting in `govern/nest.go`, rebuilt `factsView` when `ensureEvalRuntime` resets in `expert/engine/session.go`, added `intern.TypeDecimal` support to `vm/table_ops.go`, and propagated `Tables` + `ValidatedRegexes` across segment, strategy, flag, and expert builders.
+- **Lowerer, folding, validator, LSP & bench fixes.** Fixed `abs(abs)` self-arg skip in `ir/lower.go`, added bounded fixpoint constant folding + `math.NaN()` canonicalization in `ir/fold.go`, bound `lookup` table columns/decimals in `validate.go`, refreshed `cmd/arbiter-lsp` code-action defaults/keywords, added `vm.resetBudget()` in `vm/bench_test.go`, and fixed `benchmarks/runtime/go.mod` local `replace` path.
+
 ## [1.16.0] — 2026-12-08
 
 ### Added

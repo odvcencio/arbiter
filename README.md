@@ -1,12 +1,12 @@
 # arbiter
 
-## What's new in v1.15.1
+## What's new in v1.17.0
 
-- Game AI bundles preserve decision tags when hashing rule names, and view binding checks each rule and lookup scope.
-- Compiled and loaded rules agree on dynamic regex matching. Ordered comparisons with NaN return false, and table lookups sort string columns lexicographically.
-- List literals in compiled rules require values that resolve to constants. Supply runtime collections through the data context.
+- **Compiler, parser & JSON loader speedups**: Cached `*gotreesitter.ParserPool`, single-pass `CheckSourceCoverageStrict` + `LowerChecked`, lazy IR/pool maps, and typed structs in `compiler/jsonloader.go` cut 10K-rule compile memory from `77.9 MB -> 37.5 MB` (`-52%`) and allocations from `1.02M -> 660K` (`-35%`), while bundle compile drops from `6.45 ms -> 4.25 ms` (`-34%`).
+- **O(1) slots, `EvalInto`, & lazy table hash indexes**: Added `vm.SlotDataContext`, `EvalInto` / `EvalGovernedInto` reusable result APIs (`40 B/op`, `2 allocs/op`), pre-split dotted paths on `vm.StringPool`, and lazy column + equality indexes on `CompiledTable` (`634 ns` for 100-row lookups) without breaking `ARB1` wire compatibility.
+- **Validation, CLI, LSP & formatter UX**: Added Levenshtein `"did you mean ...?"` suggestions, CLI `--help`/`--version` and source-context `^` caret diagnostics, LSP `template`/`table` hover + `active_from`/`input from`/`lookup` completions, plus safety fixes for decimal `*`/`/`, flag reloads, dotted nesting, and expert `SyncFacts`.
 
-See the [v1.15.1 changelog](CHANGELOG.md#1151--2026-12-03) for the full release notes.
+See the [v1.17.0 changelog](CHANGELOG.md#1170--2026-12-13) for the full release notes.
 
 ---
 
@@ -48,20 +48,22 @@ Arbiter's numbers come from this repo's benchmarks. Cross-engine runtime compari
 
 | Metric | Arishem | Arbiter | Factor |
 |--------|---------|---------|--------|
-| 10K rule compile memory | 7.8 GB | 72 MB | **108x less** |
-| 10K rule allocations | 153M | 940K | **163x fewer** |
-| 5K rule eval memory | 3.9 GB | 160 KB | **24,375x less** |
-| Single rule eval | ~1.4ms | ~223ns | **~6,300x faster** |
+| 10K rule compile memory | 7.8 GB | 37.5 MB | **>200x less** |
+| 10K rule allocations | 153M | 660K | **>230x fewer** |
+| 5K rule eval memory | 3.9 GB | 541 B | **>7M x less** |
+| Single rule eval | ~1.4ms | ~218–276ns | **>5,000x faster** |
 
-| Engine | ns/op | B/op | allocs/op |
-|--------|-------|------|-----------|
-| **Arbiter** | 223 | 96 | 3 |
-| CEL | 82 | 24 | 2 |
-| OPA/Rego | 5,680 | 6,444 | 114 |
+Cross-engine microbenchmarks (`benchmarks/runtime`, Intel Core Ultra 9 285, `linux/amd64`, Go 1.26.11):
 
-CEL is ~2.7x faster on a bare boolean predicate — it's a lean expression evaluator. Arbiter carries rule-engine machinery (governance gates, action resolution, constant pool) and is still in the same class. OPA is 25x slower with 67x more allocations.
+| Workload | **Arbiter** | CEL | OPA / Rego |
+|----------|-------------|-----|------------|
+| Simple scalar rule | **217.8 ns/op** (`88 B`, `2 allocs`) | 104.8 ns/op (`24 B`, `2 allocs`) | 5,936 ns/op (`6,409 B`, `114 allocs`) |
+| Nested document lookup | **465.5 ns/op** (`88 B`, `2 allocs`) | 961.8 ns/op (`944 B`, `16 allocs`) | 13,773 ns/op (`13,130 B`, `253 allocs`) |
+| Compile ruleset | 66.9 µs/op (`12.9 KB`, `63 allocs`) | 46.6 µs/op (`25.5 KB`, `360 allocs`) | 189.7 µs/op (`136.1 KB`, `2,722 allocs`) |
 
-Fixed 256-element stack. The current public benchmark path is low-allocation rather than zero-allocation: `96 B/op`, `3 allocs/op`. The constant pool interns all strings and numbers — 10K rules referencing the same field names share one copy.
+Governed workloads in the same suite: full governed rule evaluation runs in **4.08 µs/op**, flag explain in **1.34 µs/op**, and forward-chaining expert sessions in **16.4 µs/op**.
+
+CEL is ~2.1x faster on a flat scalar predicate — it is a lean expression evaluator. On nested document traversal, Arbiter's interned dotted field paths evaluate **2.07x faster than CEL** and **29.6x faster than OPA**, while compiling with **2x fewer bytes** and **5.7x fewer allocations** than CEL (`541 B/op` and `5 allocs/op` across 5K rules; `269.1 ns/op`, `40 B/op` via `EvalInto`).
 
 To separate engine cost from transport cost, this repo also ships a split latency benchmark over the `fraud` example:
 
@@ -637,7 +639,7 @@ The Arbiter LSP (`arbiter-lsp`) provides:
 - **Code actions** — add missing outcome fields, add `else` to lookup, add `requires`, import quick fix
 - **Multi-file diagnostics** — errors in imported modules surface in both files
 
-The VS Code extension ships in [editors/vscode/arbiter-language](editors/vscode/arbiter-language) with format-on-save enabled by default. Tree-sitter consumers can use [highlights.scm](highlights.scm) directly.
+The VS Code extension ships in [editors/vscode/arbiter-language](editors/vscode/arbiter-language) with format-on-save enabled by default. Tree-sitter consumers can use [highlights.scm](grammar/highlights.scm) directly.
 
 ## Usage
 
@@ -1350,13 +1352,17 @@ arbiter-agent --upstream 127.0.0.1:8081 --grpc 127.0.0.1:7081 --bundle-name chec
 
 ### WASM Target
 
-`cmd/arbiter-wasm` compiles to WebAssembly for browser and edge evaluation.
+`cmd/arbiter-wasm` compiles to WebAssembly for browser and edge evaluation, paired with the zero-dependency TypeScript runtime (`cmd/arbiter-wasm/arbiter.ts`, `cmd/arbiter-wasm/wasm_exec.ts`, also packaged under `sdks/ts/`).
 
 ```bash
+# Standard Go WASM build
 GOOS=js GOARCH=wasm go build -o arbiter.wasm ./cmd/arbiter-wasm
+
+# Or build compact TinyGo WASM + TypeScript SDK bundle
+bash sdks/ts/build-wasm.sh
 ```
 
-Exposes `arbiterCompile`, `arbiterEval`, `arbiterEvalGoverned`, and `arbiterEvalStrategy` to JavaScript. Includes `loader.js` for Node.js and browser environments.
+Exposes `createRuntime()`, `ArbiterRuntime`, and compiler/evaluator helpers supporting both standard Go and TinyGo WASM ABIs (TinyGo builds compress to ~2.04 MiB brotli). See [`sdks/ts/README.md`](sdks/ts/README.md) and [`editors/playground`](editors/playground).
 
 ### Typed Evaluation
 
@@ -1466,32 +1472,34 @@ expert rule EmitDetermination priority 90 {
 
 ## Status
 
-**v1.10.0** — language contract frozen, compiler and VM stable, full IDE experience.
+**v1.17.0** — language contract frozen, compiler and VM tuned, full IDE and WASM/SDK experience.
 
 What you can rely on:
 
-- Sub-microsecond rule evaluation (223ns/rule, 10K rules in 2ms)
+- Sub-microsecond rule evaluation (`217.8 ns` scalar eval, `465.5 ns` nested doc eval, `269.1 ns` / `40 B` via `EvalInto`, `981 µs` / `541 B` across 5K rules)
+- Pooled parser, single-pass strict source coverage, `O(1)` variable slot binding (`SlotDataContext`), and lazy hash-indexed table lookups (`634 ns` on 100-row tables)
+- CLI ergonomics (`--help`, `--version`, `^` source-caret error snippets, `"did you mean ...?"` validation suggestions)
 - Module system with namespaced imports and `arbiter.toml` manifests
-- Typed declaration family: `input`, `feature`, `fact`, `outcome`, `table`
-- Compile-time input schema validation, action param type checking, regex pre-compilation
-- Lookup tables for data-driven decisions without rule explosion
-- Rule tagging with selective evaluation (`WithTags`)
-- Feature flags, strategies, expert inference, continuous arbiters
+- Typed declaration family: `input`, `feature`, `fact`, `outcome`, `table`, `template`
+- Compile-time input schema validation (`input`, `--proto`, `--go`), action param type checking, regex pre-compilation
+- Lookup tables (`table` + `lookup`) for data-driven decisions without rule explosion
+- Rule tagging with selective evaluation (`WithTags`) and compiled `.arbrules` artifacts
+- Feature flags, strategies, exact-one selection, forward-chaining expert inference, continuous arbiters
 - Governance primitives: segments, rollouts, kill switches, prerequisites, arbitraces
-- Exact decimal arithmetic with 19 unit dimensions (85+ symbols)
-- gRPC server with Prometheus metrics, structured logging (`slog`), OpenTelemetry traces
+- Exact decimal arithmetic, 19 unit dimensions (85+ symbols), and deterministic `integer` numeric profile
+- Deterministic `gameai` runtime (parser-free bundle loading, utility scoring, cooldowns, decision traces)
+- gRPC server and `arbiter-agent` sidecar with Prometheus metrics, structured logging (`slog`), OpenTelemetry traces
 - Full LSP: diagnostics, completions, hover, go-to-def, references, rename, symbols, formatting, semantic highlighting, code actions, multi-file diagnostics
 - `.test.arb` test framework, decision diff, audit replay
 - Binary bundles with obfuscation and Ed25519 signing
-- WASM compilation target
-- Node, Python, Rust SDKs
+- Zero-dependency WASM target (standard Go & TinyGo) and TypeScript (in-process WASM), Python, Rust SDKs
 
 What is evolving:
 
 - Continuous arbiter runtime (poll-based loops, source polling, worker dispatch, delivery retry are shipped; streaming triggers beyond poll are in progress)
 - Remote capability runtime ergonomics (`CapabilityService` is shipped for SDK-owned source/sink/worker plugins; richer auth/TLS/registry conventions are still evolving)
 - Fact source ecosystem (CSV, JSON, JSONL, HTTP, Terraform, Google Sheets shipped; additional connectors via `Loader`/`Saver` interfaces)
-- SDK wrapper libraries (Node, Python, and Rust wrappers now track the current control-plane surface and ship the capability-service contract; higher-level domain ergonomics beyond the gRPC model are still evolving)
+- SDK wrapper libraries (TypeScript in-process WASM runtime plus Python and Rust wrappers track the current control-plane surface and ship the capability-service contract; higher-level domain ergonomics beyond the gRPC model are still evolving)
 
 Arbiter is maintained by a solo author. Contributions, feedback, and design-partner conversations are welcome.
 
