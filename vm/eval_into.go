@@ -153,6 +153,29 @@ func newPrepared(rs *bytecode.CompiledRuleset, sp *StringPool, rules []bytecode.
 // evaluation order. The caller must not modify the slice.
 func (e *PreparedEvaluator) Rules() []int { return e.index }
 
+// EvalInto evaluates every rule in the evaluator's ruleset (no tag filter)
+// and writes the matched rules, in declaration order, into out, replacing
+// its previous contents. It applies active windows, reads the clock only
+// when a rule has one, and skips other governance gates. Values in out stay
+// valid until the next EvalInto with that buffer. Use EvalIntoMatched for
+// the []MatchedRule form, and EvalSelectionInto to evaluate a chosen
+// subset into a []MatchedRule buffer.
+func (e *Evaluator) EvalInto(dc DataContext, out *Matches) error {
+	if e == nil || e.rs == nil || e.vm == nil {
+		return fmt.Errorf("nil evaluator")
+	}
+	return evalRulesInto(e.rs, e.vm, e.rs.Rules, nil, rulesHaveWindows(e.rs.Rules), dc, out, false)
+}
+
+func rulesHaveWindows(rules []bytecode.RuleHeader) bool {
+	for _, rule := range rules {
+		if rule.HasActiveFrom || rule.HasActiveUntil {
+			return true
+		}
+	}
+	return false
+}
+
 // EvalInto evaluates the prepared rules and writes the matched rules, in
 // declaration order, into out, replacing its previous contents. It applies
 // active windows like Eval and skips other governance gates.
@@ -166,14 +189,30 @@ func (e *PreparedEvaluator) Rules() []int { return e.index }
 //
 // Values in out stay valid until the next EvalInto on this evaluator.
 func (e *PreparedEvaluator) EvalInto(dc DataContext, out *Matches) error {
+	return e.evalInto(dc, out, false)
+}
+
+// EvalFirstInto evaluates the prepared rules in declaration order and stops
+// immediately after recording the first matching (or fallback) rule.
+func (e *PreparedEvaluator) EvalFirstInto(dc DataContext, out *Matches) error {
+	return e.evalInto(dc, out, true)
+}
+
+func (e *PreparedEvaluator) evalInto(dc DataContext, out *Matches, stopAfterFirst bool) error {
 	if e == nil || e.rs == nil || e.vm == nil {
 		return fmt.Errorf("nil prepared evaluator")
 	}
+	return evalRulesInto(e.rs, e.vm, e.rules, e.index, e.hasWindows, dc, out, stopAfterFirst)
+}
+
+// evalRulesInto is the shared Matches-buffer evaluation loop behind
+// PreparedEvaluator.EvalInto/EvalFirstInto and Evaluator.EvalInto. index
+// maps a position in rules to its index in rs.Rules (nil = identity).
+func evalRulesInto(rs *bytecode.CompiledRuleset, vm *VM, rules []bytecode.RuleHeader, index []int, hasWindows bool, dc DataContext, out *Matches, stopAfterFirst bool) error {
 	if out == nil {
 		return fmt.Errorf("nil matches buffer")
 	}
 	out.Reset()
-	vm := e.vm
 	vm.resetBudget()
 	vm.resetElseRows()
 	vm.trace = out.Trace
@@ -182,13 +221,12 @@ func (e *PreparedEvaluator) EvalInto(dc DataContext, out *Matches) error {
 		vm.trace = nil
 	}()
 
-	checkWindows := e.hasWindows
+	checkWindows := hasWindows
 	var evalNanos int64
 	if checkWindows {
 		evalNanos = resolveEvalTime(dc).UnixNano()
 	}
-	rs := e.rs
-	for i, rule := range e.rules {
+	for i, rule := range rules {
 		if checkWindows && !withinWindow(rule, evalNanos) {
 			continue
 		}
@@ -201,29 +239,29 @@ func (e *PreparedEvaluator) EvalInto(dc DataContext, out *Matches) error {
 
 		held := vm.evalCondition(rs.Instructions, rule.ConditionOff, rule.ConditionLen, dc)
 		if vm.err != nil {
-			return fmt.Errorf("rule %s: %w", vm.strPool.Get(rule.NameIdx), vm.err)
+			return fmt.Errorf("rule %s: %w", vm.strAtIdx(rule.NameIdx), vm.err)
 		}
 
 		actionIdx, fallback := rule.ActionIdx, false
 		if !held {
 			if rule.FallbackIdx == 0 || int(rule.FallbackIdx) >= len(rs.Actions) {
-				e.traceRule(out.Trace, i, rule, false, false, checkStart)
+				traceRuleAt(out.Trace, vm, index, i, rule, false, false, checkStart)
 				continue
 			}
 			actionIdx, fallback = rule.FallbackIdx, true
 		}
-		e.traceRule(out.Trace, i, rule, held, fallback, checkStart)
+		traceRuleAt(out.Trace, vm, index, i, rule, held, fallback, checkStart)
 
 		m := Match{
-			Rule:     e.ruleIndex(i),
-			Name:     vm.strPool.Get(rule.NameIdx),
+			Rule:     ruleIndexAt(index, i),
+			Name:     vm.strAtIdx(rule.NameIdx),
 			Priority: int(rule.Priority),
 			Fallback: fallback,
 		}
 		out.offs = append(out.offs, len(out.params))
 		if int(actionIdx) < len(rs.Actions) {
 			action := &rs.Actions[actionIdx]
-			m.Action = vm.strPool.Get(action.NameIdx)
+			m.Action = vm.strAtIdx(action.NameIdx)
 			if err := vm.appendActionParams(rs.Instructions, action.Params, dc, out); err != nil {
 				kind := "action"
 				if fallback {
@@ -233,6 +271,9 @@ func (e *PreparedEvaluator) EvalInto(dc DataContext, out *Matches) error {
 			}
 		}
 		out.List = append(out.List, m)
+		if stopAfterFirst {
+			break
+		}
 	}
 
 	// Point each match at its parameters now that the buffer will not move.
@@ -245,6 +286,27 @@ func (e *PreparedEvaluator) EvalInto(dc DataContext, out *Matches) error {
 		out.List[i].Params = out.params[start:end:end]
 	}
 	return nil
+}
+
+func ruleIndexAt(index []int, i int) int {
+	if index != nil {
+		return index[i]
+	}
+	return i
+}
+
+func traceRuleAt(t *Trace, vm *VM, index []int, i int, rule bytecode.RuleHeader, held, fallback bool, checkStart int) {
+	if t == nil {
+		return
+	}
+	t.Rules = append(t.Rules, RuleTrace{
+		Rule:       ruleIndexAt(index, i),
+		Name:       vm.strAtIdx(rule.NameIdx),
+		Held:       held,
+		Fallback:   fallback,
+		CheckStart: checkStart,
+		CheckEnd:   len(t.Checks),
+	})
 }
 
 func (e *PreparedEvaluator) ruleIndex(i int) int {
@@ -260,7 +322,7 @@ func (e *PreparedEvaluator) traceRule(t *Trace, i int, rule bytecode.RuleHeader,
 	}
 	t.Rules = append(t.Rules, RuleTrace{
 		Rule:       e.ruleIndex(i),
-		Name:       e.vm.strPool.Get(rule.NameIdx),
+		Name:       e.vm.strAtIdx(rule.NameIdx),
 		Held:       held,
 		Fallback:   fallback,
 		CheckStart: checkStart,
@@ -297,7 +359,7 @@ func (e *PreparedEvaluator) String(v Value) string {
 	if s, ok := v.Any.(string); ok {
 		return s
 	}
-	return e.vm.strPool.Get(v.Str)
+	return e.vm.strAtIdx(v.Str)
 }
 
 // GoValue converts a value to its Go form, as Eval does for parameters: nil,

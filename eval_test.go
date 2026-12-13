@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"m31labs.dev/arbiter/vm"
 )
 
 func TestCompileAndEval(t *testing.T) {
@@ -249,5 +251,81 @@ func TestCompileTestdataRoundTrip(t *testing.T) {
 				f, len(rs.Rules), len(rs.Instructions),
 				rs.Constants.StringCount(), rs.Constants.NumberCount())
 		})
+	}
+}
+
+func TestEvalIntoAndGovernedInto(t *testing.T) {
+	src := []byte(`
+tags "plain,gov"
+
+segment high_value {
+    order.total >= 100
+}
+
+rule Plain priority 5 tag "plain" {
+    when { order.country == "US" }
+    then TagPlain { ok: true }
+}
+
+rule VIP priority 10 tag "gov" {
+    when segment high_value { order.country == "US" }
+    then ApplyDiscount { pct: 15 }
+}
+`)
+	prog, err := Compile(src)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+
+	raw := map[string]any{
+		"order": map[string]any{
+			"total":   150.0,
+			"country": "US",
+		},
+	}
+	dc := DataFromMap(raw, prog)
+
+	dst := make([]vm.MatchedRule, 0, 4)
+	got, err := EvalInto(prog, dc, dst, WithTags("plain"))
+	if err != nil {
+		t.Fatalf("EvalInto: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "Plain" || got[0].Params["ok"] != true {
+		t.Fatalf("unexpected EvalInto result: %+v", got)
+	}
+
+	govDst := make([]vm.MatchedRule, 0, 4)
+	govGot, trace, err := EvalGovernedInto(prog, dc, prog.Segments, raw, govDst, WithTags("gov"))
+	if err != nil {
+		t.Fatalf("EvalGovernedInto: %v", err)
+	}
+	if trace == nil || len(trace.Steps) == 0 {
+		t.Fatal("expected arbitrace steps from EvalGovernedInto")
+	}
+	if len(govGot) != 1 || govGot[0].Name != "VIP" || govGot[0].Params["pct"] != float64(15) {
+		t.Fatalf("unexpected EvalGovernedInto result: %+v", govGot)
+	}
+}
+
+func BenchmarkEvalSingleRuleInto(b *testing.B) {
+	prog, err := Compile([]byte(`
+rule LargeOrder priority 10 {
+    when { order.total > 100 and order.country == "US" }
+    then Flag { tier: "high" }
+}
+`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	dc := DataFromMap(map[string]any{"order": map[string]any{"total": 250.0, "country": "US"}}, prog)
+	dst := make([]vm.MatchedRule, 0, 4)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var evalErr error
+		dst, evalErr = EvalInto(prog, dc, dst)
+		if evalErr != nil || len(dst) != 1 {
+			b.Fatalf("EvalInto: len=%d err=%v", len(dst), evalErr)
+		}
 	}
 }

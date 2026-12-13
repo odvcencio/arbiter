@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"regexp"
 
 	"m31labs.dev/arbiter/bytecode"
 	dec "m31labs.dev/arbiter/decimal"
@@ -492,7 +493,36 @@ func Unmarshal(data []byte) (*bytecode.CompiledRuleset, error) {
 		Excludes:     excludes,
 		Tables:       tables,
 		LookupMetas:  lookupMetas,
+		Regexes:      precompileBundleRegexes(instructions, pool),
 	}, nil
+}
+
+func precompileBundleRegexes(instrs []byte, pool *intern.Pool) map[uint16]*regexp.Regexp {
+	if pool == nil || len(instrs) < bytecode.InstrSize*2 {
+		return nil
+	}
+	var compiled map[uint16]*regexp.Regexp
+	for ip := 0; ip+bytecode.InstrSize*2 <= len(instrs); ip += bytecode.InstrSize {
+		if bytecode.OpCode(instrs[ip]) != bytecode.OpLoadStr || instrs[ip+1] != 0 {
+			continue
+		}
+		if bytecode.OpCode(instrs[ip+bytecode.InstrSize]) != bytecode.OpMatches {
+			continue
+		}
+		arg := uint16(instrs[ip+2]) | uint16(instrs[ip+3])<<8
+		if _, exists := compiled[arg]; exists {
+			continue
+		}
+		re, err := regexp.Compile(pool.GetString(arg))
+		if err != nil {
+			continue
+		}
+		if compiled == nil {
+			compiled = make(map[uint16]*regexp.Regexp)
+		}
+		compiled[arg] = re
+	}
+	return compiled
 }
 
 // computePreservedStrings finds string indices used at runtime.

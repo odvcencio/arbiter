@@ -21,7 +21,7 @@ func Compile(source []byte, opts ...Option) (*Program, error) {
 	if err != nil {
 		return nil, err
 	}
-	program, err := ir.Lower(tree.RootNode(), source, lang)
+	program, err := ir.LowerChecked(tree.RootNode(), source, lang)
 	tree.Release()
 	if err != nil {
 		return nil, err
@@ -133,9 +133,46 @@ func Eval(prog *Program, dc vm.DataContext, opts ...EvalOption) ([]vm.MatchedRul
 	// If dc was created via DataFromMap/DataFromJSON, it shares a pool.
 	// Try to extract it; otherwise create a new one.
 	if ec, ok := dc.(*evalContextWrapper); ok {
-		return vm.EvalRules(rs, ec.inner, ec.pool, sel.rules)
+		ev := prog.borrowEvaluator(rs, ec.pool)
+		defer prog.releaseEvaluator(rs, ec.pool, ev)
+		return ev.EvalSelection(sel.rules, ec.inner)
 	}
-	return vm.EvalRules(rs, dc, vm.NewStringPool(rs.Constants.Strings()), sel.rules)
+	sp := prog.stringPool()
+	ev := prog.borrowEvaluator(rs, sp)
+	defer prog.releaseEvaluator(rs, sp, ev)
+	return ev.EvalSelection(sel.rules, dc)
+}
+
+// EvalInto is Eval with a reusable result buffer: dst is truncated to
+// dst[:0] and its slots are overwritten in place. Each reused slot's Params
+// map is cleared and refilled when the new match's action has parameters,
+// and left nil when it has none — the same map shapes Eval produces, so
+// results are interchangeable with Eval's. Pass nil dst to allocate fresh.
+// Reusing dst means earlier results that share its slots (or their Params
+// maps) are overwritten, so this suits callers that consume results before
+// the next call. On error it returns nil, like Eval.
+func EvalInto(prog *Program, dc vm.DataContext, dst []vm.MatchedRule, opts ...EvalOption) ([]vm.MatchedRule, error) {
+	if prog == nil {
+		return nil, fmt.Errorf("nil program")
+	}
+	rs := prog.Ruleset
+	if rs == nil {
+		return nil, fmt.Errorf("nil ruleset")
+	}
+	evalOpts := applyEvalOptions(opts)
+	sel := prog.selection(rs, evalOpts.tags)
+	if sel.err != nil {
+		return nil, sel.err
+	}
+	if ec, ok := dc.(*evalContextWrapper); ok {
+		ev := prog.borrowEvaluator(rs, ec.pool)
+		defer prog.releaseEvaluator(rs, ec.pool, ev)
+		return ev.EvalSelectionInto(sel.rules, ec.inner, dst)
+	}
+	sp := prog.stringPool()
+	ev := prog.borrowEvaluator(rs, sp)
+	defer prog.releaseEvaluator(rs, sp, ev)
+	return ev.EvalSelectionInto(sel.rules, dc, dst)
 }
 
 // EvalDebug traces ordinary rule evaluation. For selected rules with
@@ -155,7 +192,7 @@ func EvalDebug(prog *Program, dc vm.DataContext, opts ...EvalOption) vm.DebugRes
 	if ec, ok := dc.(*evalContextWrapper); ok {
 		return vm.EvalDebugWithTagFilter(rs, ec.inner, ec.pool, evalOpts.tags)
 	}
-	return vm.EvalDebugWithTagFilter(rs, dc, vm.NewStringPool(rs.Constants.Strings()), evalOpts.tags)
+	return vm.EvalDebugWithTagFilter(rs, dc, prog.stringPool(), evalOpts.tags)
 }
 
 func ruleRequiresGovernance(rule compiler.RuleHeader) bool {
@@ -177,9 +214,19 @@ func EvalGoverned(prog *Program, dc vm.DataContext, segments *govern.SegmentSet,
 	return EvalGovernedWithOverrides(prog, dc, segments, ctx, "", nil, opts...)
 }
 
+// EvalGovernedInto is EvalGoverned with a reusable result buffer: dst is
+// truncated to dst[:0] and its slots are overwritten in place, reusing each
+// slot's Params map when the new match's action has parameters and leaving
+// Params nil when it has none, exactly as EvalGoverned produces. Governance
+// decisions, the arbitrace, and error behaviour are unchanged. On error it
+// returns nil results with the arbitrace built so far, like EvalGoverned.
+func EvalGovernedInto(prog *Program, dc vm.DataContext, segments *govern.SegmentSet, ctx map[string]any, dst []vm.MatchedRule, opts ...EvalOption) ([]vm.MatchedRule, *govern.Arbitrace, error) {
+	return evalGoverned(prog, dc, govern.NewRequestCache(segments, ctx), "", nil, opts, dst)
+}
+
 // EvalGovernedWithOverrides evaluates a program while applying runtime overrides.
 func EvalGovernedWithOverrides(prog *Program, dc vm.DataContext, segments *govern.SegmentSet, ctx map[string]any, bundleID string, view overrides.View, opts ...EvalOption) ([]vm.MatchedRule, *govern.Arbitrace, error) {
-	return evalGoverned(prog, dc, govern.NewRequestCache(segments, ctx), bundleID, view, opts)
+	return evalGoverned(prog, dc, govern.NewRequestCache(segments, ctx), bundleID, view, opts, nil)
 }
 
 // EvalDecision evaluates a program with one snapshot for its VM and governance.
@@ -192,10 +239,10 @@ func EvalDecision(prog *Program, decision govern.DecisionSnapshot, opts ...EvalO
 	}
 	cache := decision.RequestCache(prog.Segments)
 	bundleID, view := decision.Overrides()
-	return evalGoverned(prog, DataFromMap(cache.Context(), prog), cache, bundleID, view, opts)
+	return evalGoverned(prog, DataFromMap(cache.Context(), prog), cache, bundleID, view, opts, nil)
 }
 
-func evalGoverned(prog *Program, dc vm.DataContext, cache *govern.RequestCache, bundleID string, view overrides.View, opts []EvalOption) ([]vm.MatchedRule, *govern.Arbitrace, error) {
+func evalGoverned(prog *Program, dc vm.DataContext, cache *govern.RequestCache, bundleID string, view overrides.View, opts []EvalOption, dst []vm.MatchedRule) ([]vm.MatchedRule, *govern.Arbitrace, error) {
 	if prog == nil {
 		return nil, &govern.Arbitrace{}, fmt.Errorf("nil program")
 	}
@@ -204,11 +251,12 @@ func evalGoverned(prog *Program, dc vm.DataContext, cache *govern.RequestCache, 
 		return nil, &govern.Arbitrace{}, fmt.Errorf("nil ruleset")
 	}
 	evalOpts := applyEvalOptions(opts)
-	conditionSources := ruleConditionSources(prog)
+	sel := prog.selection(rs, evalOpts.tags)
+	conditionSources := prog.cachedConditionSources()
 	if ec, ok := dc.(*evalContextWrapper); ok {
-		return evalGovernedWithPool(rs, ec.inner, ec.pool, conditionSources, cache, bundleID, view, evalOpts.tags)
+		return evalGovernedWithPool(prog, rs, ec.inner, ec.pool, sel.rules, conditionSources, cache, bundleID, view, dst)
 	}
-	return evalGovernedWithPool(rs, dc, vm.NewStringPool(rs.Constants.Strings()), conditionSources, cache, bundleID, view, evalOpts.tags)
+	return evalGovernedWithPool(prog, rs, dc, prog.stringPool(), sel.rules, conditionSources, cache, bundleID, view, dst)
 }
 
 // evalContextWrapper wraps a DataContext with its StringPool.
@@ -219,6 +267,33 @@ type evalContextWrapper struct {
 
 func (w *evalContextWrapper) Get(key string) vm.Value {
 	return w.inner.Get(key)
+}
+
+// GetIndexed delegates to the inner context when it resolves by pool index,
+// so the wrapper itself satisfies vm.IndexedDataContext.
+func (w *evalContextWrapper) GetIndexed(idx uint16, key string) vm.Value {
+	if idc, ok := w.inner.(vm.IndexedDataContext); ok {
+		return idc.GetIndexed(idx, key)
+	}
+	return w.inner.Get(key)
+}
+
+// SlotIndex delegates to the inner context when it binds slots, so the
+// wrapper itself satisfies vm.SlotDataContext. Root evaluation unwraps the
+// wrapper before evaluating, so this mainly serves direct vm callers.
+func (w *evalContextWrapper) SlotIndex(name string) (int, bool) {
+	if sdc, ok := w.inner.(vm.SlotDataContext); ok {
+		return sdc.SlotIndex(name)
+	}
+	return 0, false
+}
+
+// GetSlot delegates to the inner context when it binds slots.
+func (w *evalContextWrapper) GetSlot(slot int) (vm.Value, bool) {
+	if sdc, ok := w.inner.(vm.SlotDataContext); ok {
+		return sdc.GetSlot(slot)
+	}
+	return vm.NullVal(), false
 }
 
 // DataFromMap creates a DataContext from a Go map.
@@ -267,8 +342,10 @@ func compileSegmentRuleset(program *ir.Program, segment *ir.Segment) (*compiler.
 		return nil, fmt.Errorf("nil segment program")
 	}
 	synthetic := &ir.Program{
-		Consts: program.Consts,
-		Exprs:  program.Exprs,
+		Consts:           program.Consts,
+		Tables:           program.Tables,
+		Exprs:            program.Exprs,
+		ValidatedRegexes: program.ValidatedRegexes,
 		Rules: []ir.Rule{
 			{
 				Name:         "__seg_" + segment.Name,
@@ -282,19 +359,21 @@ func compileSegmentRuleset(program *ir.Program, segment *ir.Segment) (*compiler.
 	return compiler.CompileIR(synthetic)
 }
 
-func evalGovernedWithPool(rs *compiler.CompiledRuleset, dc vm.DataContext, sp *vm.StringPool, conditionSources map[string]string, rc *govern.RequestCache, bundleID string, view overrides.View, tags []string) ([]vm.MatchedRule, *govern.Arbitrace, error) {
+func evalGovernedWithPool(prog *Program, rs *compiler.CompiledRuleset, dc vm.DataContext, sp *vm.StringPool, rules []compiler.RuleHeader, conditionSources map[string]string, rc *govern.RequestCache, bundleID string, view overrides.View, dst []vm.MatchedRule) ([]vm.MatchedRule, *govern.Arbitrace, error) {
 	if rs == nil {
 		return nil, &govern.Arbitrace{}, fmt.Errorf("nil ruleset")
 	}
 
 	trace := &govern.Arbitrace{}
-	evaluator := vm.NewEvaluator(rs, sp)
-	var matched []vm.MatchedRule
+	evaluator := prog.borrowEvaluator(rs, sp)
+	defer prog.releaseEvaluator(rs, sp, evaluator)
+	// Reusable result buffer (see EvalGovernedInto): slots are overwritten
+	// in place and each slot's Params map is refilled by Build*Into.
+	orig := dst
+	matched := dst[:0]
+	pos := 0
 
-	for _, rule := range rs.Rules {
-		if !rs.RuleMatchesTags(rule, tags) {
-			continue
-		}
+	for _, rule := range rules {
 		ruleName := evaluator.String(rule.NameIdx)
 		var killSwitchOverride *bool
 		var rolloutOverride *uint16
@@ -361,18 +440,22 @@ func evalGovernedWithPool(rs *compiler.CompiledRuleset, dc vm.DataContext, sp *v
 		if !condOK {
 			rc.RecordRuleResult(ruleName, false)
 			if evaluator.HasFallback(rule) {
-				mr, err := evaluator.BuildFallback(rule, dc)
-				if err != nil {
-					return nil, trace, fmt.Errorf("rule %s fallback %s: %w", ruleName, mr.Action, err)
+				var slot vm.MatchedRule
+				if pos < len(orig) {
+					slot.Params = orig[pos].Params
+				}
+				if err := evaluator.BuildFallbackInto(rule, dc, &slot); err != nil {
+					return nil, trace, fmt.Errorf("rule %s fallback %s: %w", ruleName, slot.Action, err)
 				}
 				trace.AppendScoped(govern.ArbitracePhaseEffect, govern.ArbitraceScopeRule, ruleName, govern.ArbitraceKindFallback, "", "fallback", true, "otherwise arm selected")
-				matched = append(matched, mr)
+				matched = append(matched, slot)
+				pos++
 			}
 			continue
 		}
 
 		if spec := effectiveRuleRollout(rule, rs, ruleName, bundleID, rolloutOverride); spec != nil {
-			decision := govern.DecidePercentRollout(*spec, rc.Context())
+			decision := govern.DecidePercentRollout(*spec, rc.NestedContext())
 			trace.AppendScoped(govern.ArbitracePhaseGovernance, govern.ArbitraceScopeRule, ruleName, govern.ArbitraceKindRollout, spec.Namespace, spec.CheckLabel(), decision.Allowed, decision.Detail())
 			if !decision.Allowed {
 				rc.RecordRuleResult(ruleName, false)
@@ -381,11 +464,15 @@ func evalGovernedWithPool(rs *compiler.CompiledRuleset, dc vm.DataContext, sp *v
 		}
 
 		rc.RecordRuleResult(ruleName, true)
-		mr, err := evaluator.BuildMatch(rule, dc)
-		if err != nil {
-			return nil, trace, fmt.Errorf("rule %s action %s: %w", ruleName, mr.Action, err)
+		var slot vm.MatchedRule
+		if pos < len(orig) {
+			slot.Params = orig[pos].Params
 		}
-		matched = append(matched, mr)
+		if err := evaluator.BuildMatchInto(rule, dc, &slot); err != nil {
+			return nil, trace, fmt.Errorf("rule %s action %s: %w", ruleName, slot.Action, err)
+		}
+		matched = append(matched, slot)
+		pos++
 	}
 
 	return matched, trace, nil

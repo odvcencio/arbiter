@@ -24,7 +24,12 @@ type StringPool struct {
 	strs  []string
 	view  atomic.Value
 	index map[string]uint16
-	err   error
+	// splitPaths[i] is strs[i] pre-split on '.' for dotted-path walks.
+	// It is maintained alongside strs: built by NewStringPool and appended
+	// by Intern, so a pooled lookup never re-splits a name per call.
+	splitPaths [][]string
+	splitView  atomic.Value // stores [][]string, the published splitPaths
+	err        error
 }
 
 func NewStringPool(strs []string) *StringPool {
@@ -41,9 +46,45 @@ func NewStringPool(strs []string) *StringPool {
 	for i, s := range owned {
 		idx[s] = uint16(i)
 	}
-	sp := &StringPool{strs: owned, index: idx, err: poolErr}
+	splitPaths := make([][]string, len(owned))
+	for i, s := range owned {
+		splitPaths[i] = splitDottedPath(s)
+	}
+	sp := &StringPool{strs: owned, index: idx, splitPaths: splitPaths, err: poolErr}
 	sp.view.Store(owned)
+	sp.splitView.Store(splitPaths)
 	return sp
+}
+
+// splitDottedPath pre-splits a pooled name on '.'. strings.Split always
+// returns at least one segment, so a plain name yields a one-element slice.
+func splitDottedPath(s string) []string {
+	return strings.Split(s, ".")
+}
+
+// splitPath returns the cached dotted segments for pool index idx, or nil
+// when idx is out of range. The returned slice is shared and must not be
+// modified by the caller.
+func (sp *StringPool) splitPath(idx uint16) []string {
+	if sp == nil {
+		return nil
+	}
+	paths, _ := sp.splitView.Load().([][]string)
+	if int(idx) >= len(paths) {
+		return nil
+	}
+	return paths[idx]
+}
+
+// indexOf reports the pool index for name without interning it.
+func (sp *StringPool) indexOf(name string) (uint16, bool) {
+	if sp == nil {
+		return 0, false
+	}
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	idx, ok := sp.index[name]
+	return idx, ok
 }
 
 // snapshot returns the strings interned so far. Indices below its length
@@ -82,8 +123,10 @@ func (sp *StringPool) Intern(s string) uint16 {
 	}
 	idx := uint16(len(sp.strs))
 	sp.strs = append(sp.strs, s)
+	sp.splitPaths = append(sp.splitPaths, splitDottedPath(s))
 	sp.index[s] = idx
 	sp.view.Store(sp.strs)
+	sp.splitView.Store(sp.splitPaths)
 	return idx
 }
 
@@ -112,6 +155,24 @@ type IndexedDataContext interface {
 	GetIndexed(idx uint16, key string) Value
 }
 
+// SlotDataContext is an optional DataContext extension for contexts that
+// bind variable names to integer slots ahead of time. The VM caches the
+// slot for each pooled variable name (see VM.varSlots) and then fetches the
+// value with GetSlot, avoiding a fresh name lookup per load.
+//
+// SlotIndex must return what Get would resolve for name: (slot, true) when
+// the context has a slot for name, and (_, false) when it does not. The VM
+// falls back to Get/GetIndexed for names without a slot, so returning false
+// is always safe. GetSlot must return (value, true) for a slot SlotIndex
+// handed out (the value may be null when the underlying data has no entry),
+// and (_, false) for a slot it does not know; the VM also falls back then,
+// so a false second result can only cost speed, never correctness.
+type SlotDataContext interface {
+	DataContext
+	SlotIndex(name string) (int, bool)
+	GetSlot(slot int) (Value, bool)
+}
+
 // mapContext wraps a map[string]any with dot-notation key traversal.
 type mapContext struct {
 	data map[string]any
@@ -136,8 +197,81 @@ func (mc *mapContext) Get(key string) Value {
 	if val, ok := mc.data[key]; ok {
 		return anyToValue(val, mc.pool)
 	}
+	if strings.IndexByte(key, '.') < 0 {
+		return NullVal()
+	}
 	val := resolve(mc.data, key)
 	return anyToValue(val, mc.pool)
+}
+
+// GetByIdx returns the value for the pooled name at idx. It is the pooled
+// counterpart of Get: the dotted segments come from the pool's splitPaths
+// cache, so the walk neither scans key with strings.IndexByte nor allocates
+// a segments slice per lookup. An exact dotted key in the data still wins
+// over the nested walk, matching Get. Indices outside the pool give null.
+func (mc *mapContext) GetByIdx(idx uint16) Value {
+	segs := mc.pool.splitPath(idx)
+	if segs == nil {
+		return NullVal()
+	}
+	return mc.getWithSegments(mc.pool.Get(idx), segs)
+}
+
+// GetIndexed implements IndexedDataContext using the pooled segments when
+// idx names key in this context's pool. When the caller's pool and this
+// pool disagree at idx, it falls back to resolving key by name.
+func (mc *mapContext) GetIndexed(idx uint16, key string) Value {
+	if segs := mc.pool.splitPath(idx); segs != nil && mc.pool.Get(idx) == key {
+		return mc.getWithSegments(key, segs)
+	}
+	return mc.Get(key)
+}
+
+// SlotIndex implements SlotDataContext. The slot for a name is its index in
+// the context's string pool, so slots line up with the VM's pooled variable
+// indices. Names that are not pooled have no slot; the VM falls back to Get
+// for them.
+func (mc *mapContext) SlotIndex(name string) (int, bool) {
+	idx, ok := mc.pool.indexOf(name)
+	if !ok {
+		return 0, false
+	}
+	return int(idx), true
+}
+
+// GetSlot implements SlotDataContext: slot is a pool index, as returned by
+// SlotIndex. A slot inside the pool always reports ok, with a null value
+// when the data has no entry for the name; a slot outside the pool reports
+// false so the caller can fall back to a name lookup.
+func (mc *mapContext) GetSlot(slot int) (Value, bool) {
+	if slot < 0 || slot > maxStringPoolIndex {
+		return NullVal(), false
+	}
+	segs := mc.pool.splitPath(uint16(slot))
+	if segs == nil {
+		return NullVal(), false
+	}
+	return mc.getWithSegments(mc.pool.Get(uint16(slot)), segs), true
+}
+
+// getWithSegments resolves key against the data: an exact key first (so a
+// flat "user.id" entry beats the nested user -> id walk, as in Get), then a
+// walk of the pre-split segments through nested maps.
+func (mc *mapContext) getWithSegments(key string, segs []string) Value {
+	if val, ok := mc.data[key]; ok {
+		return anyToValue(val, mc.pool)
+	}
+	if len(segs) <= 1 {
+		return NullVal()
+	}
+	var current any = mc.data
+	for _, part := range segs {
+		current = resolvePart(current, part)
+		if current == nil {
+			return NullVal()
+		}
+	}
+	return anyToValue(current, mc.pool)
 }
 
 // resolve walks dot-separated keys through nested values.
@@ -202,9 +336,9 @@ func anyToValue(v any, pool *StringPool) Value {
 	case uint64:
 		return NumVal(float64(val))
 	case string:
-		return Value{Typ: TypeString, Any: val}
+		return Value{Typ: TypeString, Any: v}
 	case dec.Value:
-		return DecimalVal(val)
+		return DecimalVal(v)
 	case units.Quantity:
 		n, _, err := units.Normalize(val.Value, val.Unit)
 		if err != nil {
@@ -217,7 +351,7 @@ func anyToValue(v any, pool *StringPool) Value {
 		}
 		return NullVal()
 	case []any:
-		return DynListVal(val)
+		return DynListVal(v)
 	case []string:
 		return DynListVal(stringsToAny(val))
 	case []float64:
@@ -233,7 +367,7 @@ func anyToValue(v any, pool *StringPool) Value {
 	case []map[string]any:
 		return DynListVal(mapsToAny(val))
 	case map[string]any:
-		return ObjectVal(val)
+		return ObjectVal(v)
 	default:
 		return NullVal()
 	}

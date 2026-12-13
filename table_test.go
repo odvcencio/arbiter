@@ -435,3 +435,161 @@ rule Transcode {
 		t.Fatalf("expected error mentioning column name, got: %v", err)
 	}
 }
+
+func TestTableDecimalColumnAndStrategyExpertLookup(t *testing.T) {
+	src := []byte(`
+table fee_tiers {
+    tier: string | fee: decimal<currency>
+    "gold"       | 1.25 USD
+    "silver"     | 2.50 USD
+}
+
+outcome FeeQuote {
+    fee: decimal<currency>
+}
+
+expert rule PickFee {
+    when {
+        let row = lookup fee_tiers where tier == account.tier else { tier: "base", fee: 5.00 USD }
+        row.fee < 2.00 USD
+    }
+    then emit FeeQuote {
+        fee: row.fee,
+    }
+}
+
+rule BestFee {
+    when { true }
+    then Fee {
+        let row = lookup fee_tiers where fee >= 1.00 USD order by fee asc
+        fee: row.fee,
+    }
+}
+`)
+	prog, err := Compile(src)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	matched, err := Eval(prog, DataFromMap(nil, prog))
+	if err != nil {
+		t.Fatalf("Eval: %v", err)
+	}
+	if len(matched) != 1 || matched[0].Params["fee"] == nil {
+		t.Fatalf("expected decimal fee from table lookup, got %+v", matched)
+	}
+}
+
+func TestTableIndexedEqualityAndOrderBy(t *testing.T) {
+	src := []byte(`
+table rates {
+    region: string | tier: number | enabled: bool | rate: decimal<currency>
+    "us"           | 2            | true          | 2.50 USD
+    "us"           | 1            | true          | 1.25 USD
+    "eu"           | 1            | false         | 3.00 USD
+}
+
+rule ByRegionAsc {
+    when { true }
+    then Out {
+        let row = lookup rates where region == req.region order by tier asc else { tier: 0, rate: 9.99 USD }
+        tier: row.tier,
+        rate: row.rate,
+    }
+}
+
+rule ByRegionDesc {
+    when { true }
+    then Out {
+        let row = lookup rates where region == req.region order by tier desc else { tier: 0, rate: 9.99 USD }
+        tier: row.tier,
+    }
+}
+
+rule ByBoolCol {
+    when { true }
+    then Out {
+        let row = lookup rates where enabled == false else { region: "none" }
+        region: row.region,
+    }
+}
+
+rule ByDecimalCol {
+    when { true }
+    then Out {
+        let row = lookup rates where rate == 1.25 USD else { tier: 0 }
+        tier: row.tier,
+    }
+}
+
+rule ComplexWhereFallback {
+    when { true }
+    then Out {
+        let row = lookup rates where region == req.region and tier > 1 else { tier: 0 }
+        tier: row.tier,
+    }
+}
+`)
+	prog, err := Compile(src)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	matched, err := Eval(prog, DataFromMap(map[string]any{"req": map[string]any{"region": "us"}}, prog))
+	if err != nil {
+		t.Fatalf("Eval: %v", err)
+	}
+	if len(matched) != 5 {
+		t.Fatalf("expected 5 matched rules, got %d", len(matched))
+	}
+	if matched[0].Params["tier"] != float64(1) {
+		t.Fatalf("ByRegionAsc tier = %v, want 1", matched[0].Params["tier"])
+	}
+	if matched[1].Params["tier"] != float64(2) {
+		t.Fatalf("ByRegionDesc tier = %v, want 2", matched[1].Params["tier"])
+	}
+	if matched[2].Params["region"] != "eu" {
+		t.Fatalf("ByBoolCol region = %v, want eu", matched[2].Params["region"])
+	}
+	if matched[3].Params["tier"] != float64(1) {
+		t.Fatalf("ByDecimalCol tier = %v, want 1", matched[3].Params["tier"])
+	}
+	if matched[4].Params["tier"] != float64(2) {
+		t.Fatalf("ComplexWhereFallback tier = %v, want 2", matched[4].Params["tier"])
+	}
+
+	// Verify miss falls back to else row cleanly.
+	missed, err := Eval(prog, DataFromMap(map[string]any{"req": map[string]any{"region": "jp"}}, prog))
+	if err != nil {
+		t.Fatalf("Eval miss: %v", err)
+	}
+	if missed[0].Params["tier"] != float64(0) {
+		t.Fatalf("miss fallback tier = %v, want 0", missed[0].Params["tier"])
+	}
+}
+
+func BenchmarkTableLookup100Rows(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString("table rules_tbl {\n    code: string | weight: number\n")
+	for i := 0; i < 100; i++ {
+		sb.WriteString("    \"k")
+		sb.WriteByte('0' + byte(i/10))
+		sb.WriteByte('0' + byte(i%10))
+		sb.WriteString("\" | ")
+		sb.WriteByte('0' + byte(i/10))
+		sb.WriteByte('0' + byte(i%10))
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("}\nrule LookupCode {\n    when {\n        let row = lookup rules_tbl where code == req.code\n        row.weight >= 90\n    }\n    then Hit { weight: row.weight }\n}\n")
+	prog, err := Compile([]byte(sb.String()))
+	if err != nil {
+		b.Fatalf("Compile: %v", err)
+	}
+	dc := DataFromMap(map[string]any{"req": map[string]any{"code": "k95"}}, prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		res, err := Eval(prog, dc)
+		if err != nil || len(res) != 1 {
+			b.Fatalf("Eval: len=%d err=%v", len(res), err)
+		}
+	}
+}

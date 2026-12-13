@@ -1,6 +1,7 @@
 package arbiter
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -1173,5 +1174,52 @@ rule Invoice {
 	expected := dec.MustParse("149.97", "USD")
 	if !amount.Equal(expected) {
 		t.Errorf("expected %s, got %s", expected, amount)
+	}
+}
+
+func TestDecimalNumberMulDivNoPanic(t *testing.T) {
+	src := `
+rule Scale {
+	when { true }
+	then Out {
+		scaled_up: 10.50 USD * x,
+		scaled_down: 10.50 USD / x,
+	}
+}
+`
+	prog, err := Compile([]byte(src))
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+
+	for _, x := range []float64{1e6, 1e-5} {
+		dc := DataFromMap(map[string]any{"x": x}, prog)
+		matched, err := Eval(prog, dc)
+		if err != nil {
+			t.Fatalf("eval(x=%v): %v", x, err)
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 match, got %d", len(matched))
+		}
+		if _, ok := matched[0].Params["scaled_up"].(dec.Value); !ok {
+			t.Fatalf("scaled_up not decimal: %T", matched[0].Params["scaled_up"])
+		}
+	}
+
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		dc := DataFromMap(map[string]any{"x": bad}, prog)
+		if _, err := Eval(prog, dc); err == nil {
+			t.Fatalf("expected error for non-finite x=%v, got nil", bad)
+		}
+	}
+
+	ratioSrc := `
+rule Ratio {
+	when { ((100 USD / 25 USD) * 1 USD) == 4 USD and (10 USD * 2) == 20 USD }
+	then Ok {}
+}
+`
+	if !evalRule(t, ratioSrc, nil) {
+		t.Fatal("expected decimal ratio and scaling rule to match")
 	}
 }

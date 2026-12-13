@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"m31labs.dev/arbiter/bytecode"
@@ -203,11 +204,23 @@ func (vm *VM) evalMathOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 			ad, aok := a.Any.(dec.Value)
 			bd, bok := b.Any.(dec.Value)
 			if !aok && a.Typ == TypeNumber {
-				ad = dec.MustParse(fmt.Sprintf("%g", a.Num), "")
+				var err error
+				ad, err = floatToDecimal(a.Num)
+				if err != nil {
+					vm.setErr(err)
+					vm.push(NullVal())
+					break
+				}
 				aok = true
 			}
 			if !bok && b.Typ == TypeNumber {
-				bd = dec.MustParse(fmt.Sprintf("%g", b.Num), "")
+				var err error
+				bd, err = floatToDecimal(b.Num)
+				if err != nil {
+					vm.setErr(err)
+					vm.push(NullVal())
+					break
+				}
 				bok = true
 			}
 			if aok && bok {
@@ -234,11 +247,23 @@ func (vm *VM) evalMathOp(ip uint32, op bytecode.OpCode) (uint32, bool) {
 			ad, aok := a.Any.(dec.Value)
 			bd, bok := b.Any.(dec.Value)
 			if !aok && a.Typ == TypeNumber {
-				ad = dec.MustParse(fmt.Sprintf("%g", a.Num), "")
+				var err error
+				ad, err = floatToDecimal(a.Num)
+				if err != nil {
+					vm.setErr(err)
+					vm.push(NullVal())
+					break
+				}
 				aok = true
 			}
 			if !bok && b.Typ == TypeNumber {
-				bd = dec.MustParse(fmt.Sprintf("%g", b.Num), "")
+				var err error
+				bd, err = floatToDecimal(b.Num)
+				if err != nil {
+					vm.setErr(err)
+					vm.push(NullVal())
+					break
+				}
 				bok = true
 			}
 			if aok && bok {
@@ -653,6 +678,13 @@ func (vm *VM) evalLocalOp(ip uint32, op bytecode.OpCode, arg uint16) (uint32, bo
 	if op != bytecode.OpSetLocal {
 		return 0, false
 	}
-	vm.bindLocal(vm.strPool.Get(arg), localValue(vm.pop()))
+	vm.bindLocal(vm.strAtIdx(arg), localValue(vm.pop()))
 	return nextInstruction(ip), true
+}
+
+func floatToDecimal(n float64) (dec.Value, error) {
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return dec.Value{}, fmt.Errorf("cannot convert non-finite number %v to decimal", n)
+	}
+	return dec.Parse(strconv.FormatFloat(n, 'f', -1, 64), "")
 }

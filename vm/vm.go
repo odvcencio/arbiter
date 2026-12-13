@@ -76,9 +76,18 @@ type VM struct {
 	elseUsed  int
 	idc       IndexedDataContext
 	trace     *Trace
-	strs      []string // string pool snapshot for constant indices
-	localMask []bool   // per string index: can the name be a local? nil = unknown
-	iters     []iterState
+	strs      []string  // string pool snapshot for constant indices
+	nums      []float64 // number pool snapshot for constant indices
+	localMask []bool    // per string index: can the name be a local? nil = unknown
+	// varSlots maps a string-pool index to a slot in slotDC, or -1 when the
+	// bound SlotDataContext has no slot for that name. It is built by
+	// BindSlots (lazily, via ensureSlots, on first use with a slot context)
+	// for the snapshot in strs and discarded when the ruleset, the snapshot
+	// length, or the bound context changes. nil means no slot context bound.
+	varSlots []int32
+	slotDC   SlotDataContext
+	slotRS   *bytecode.CompiledRuleset
+	iters    []iterState
 	regexes   map[string]*regexp.Regexp
 	regexLRU  []string
 	badRe     map[string]struct{}
@@ -107,11 +116,151 @@ func (vm *VM) resetBudget() {
 }
 
 func newVM(rs *bytecode.CompiledRuleset, sp *StringPool) *VM {
+	var nums []float64
+	if rs.Constants != nil {
+		nums = rs.Constants.Numbers()
+	}
 	return &VM{
 		pool:    rs.Constants,
 		strPool: sp,
 		rs:      rs,
 		strs:    sp.snapshot(),
+		nums:    nums,
+	}
+}
+
+// BindSlots binds sdc as this VM's slot context and (re)builds varSlots:
+// one entry per name in the VM's string snapshot, holding the slot sdc
+// assigns that name or -1 when sdc has none. OpLoadVar then fetches those
+// variables with GetSlot in O(1) instead of a name lookup. Binding allocates
+// the varSlots slice once; rebinding replaces it. A nil sdc unbinds.
+func (vm *VM) BindSlots(sdc SlotDataContext) {
+	if vm == nil {
+		return
+	}
+	if sdc == nil {
+		vm.slotDC = nil
+		vm.varSlots = nil
+		vm.slotRS = nil
+		return
+	}
+	varSlots := make([]int32, len(vm.strs))
+	for i, name := range vm.strs {
+		varSlots[i] = -1
+		if slot, ok := sdc.SlotIndex(name); ok && slot >= 0 {
+			varSlots[i] = int32(slot)
+		}
+	}
+	vm.varSlots = varSlots
+	vm.slotDC = sdc
+	vm.slotRS = vm.rs
+}
+
+// ensureSlots returns the SlotDataContext to fetch variables from for dc,
+// binding it first when the cached varSlots do not belong to dc, this
+// ruleset, or this string snapshot. It returns nil when dc has no slots;
+// callers then use the indexed or name lookup exactly as before. The cache
+// survives resetTransient (which runs per rule) but is rebuilt whenever the
+// context instance changes, so a reused VM never reads slots belonging to a
+// previous request's context.
+func (vm *VM) ensureSlots(dc DataContext) SlotDataContext {
+	if vm == nil || dc == nil {
+		return nil
+	}
+	sdc, ok := dc.(SlotDataContext)
+	if !ok {
+		return nil
+	}
+	if vm.slotDC != nil && vm.slotRS == vm.rs && len(vm.varSlots) == len(vm.strs) &&
+		(sameSlotContext(vm.slotDC, sdc) || sameMapSlotPool(vm.slotDC, sdc)) {
+		// Keep the returned context current: GetSlot runs on sdc, only the
+		// name->slot mapping is reused. Two map contexts over the same pool
+		// share that mapping because mapContext slots are pool indices.
+		vm.slotDC = sdc
+		return sdc
+	}
+	vm.BindSlots(sdc)
+	return sdc
+}
+
+// sameSlotContext reports whether two slot contexts are the same instance.
+// The comparison is recovered: a context whose dynamic type is not
+// comparable would panic on ==, and such a context is simply treated as
+// changed on every call (correct, only slower to rebind).
+func sameSlotContext(a, b SlotDataContext) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
+}
+
+func sameMapSlotPool(a, b SlotDataContext) bool {
+	ma, okA := a.(*mapContext)
+	mb, okB := b.(*mapContext)
+	return okA && okB && ma.pool == mb.pool
+}
+
+// slotValue fetches pooled variable arg from sdc through varSlots. It
+// reports false when there is no usable slot (no bound context, arg outside
+// the cache, a -1 entry, or GetSlot declining the slot), which tells the
+// caller to fall back to the indexed or name lookup.
+func (vm *VM) slotValue(arg uint16, sdc SlotDataContext) (Value, bool) {
+	if sdc == nil || int(arg) >= len(vm.varSlots) {
+		return Value{}, false
+	}
+	slot := vm.varSlots[arg]
+	if slot < 0 {
+		return Value{}, false
+	}
+	return sdc.GetSlot(int(slot))
+}
+
+// trySlotLoadVar pushes pooled variable arg from the bound slot context,
+// respecting local bindings exactly as loadVar does, and reports whether it
+// handled the load. It performs the same post-load NumericInteger check and
+// trace recording as loadVar, so the slot path changes only where the value
+// comes from, never how it is treated afterwards.
+func (vm *VM) trySlotLoadVar(arg uint16, dc DataContext) bool {
+	sdc := vm.ensureSlots(dc)
+	if sdc == nil {
+		return false
+	}
+	if vm.localMask == nil || (int(arg) < len(vm.localMask) && vm.localMask[arg]) {
+		var key string
+		if int(arg) < len(vm.strs) {
+			key = vm.strs[arg]
+		} else {
+			key = vm.strPool.Get(arg)
+		}
+		if local, ok := vm.lookupLocal(key); ok {
+			vm.pushFrom(&local)
+			vm.finishLoadVar()
+			return true
+		}
+	}
+	v, ok := vm.slotValue(arg, sdc)
+	if !ok {
+		return false
+	}
+	vm.pushFrom(&v)
+	vm.finishLoadVar()
+	return true
+}
+
+// finishLoadVar applies the checks loadVar applies after pushing a loaded
+// variable: the NumericInteger guard and boolean trace recording.
+func (vm *VM) finishLoadVar() {
+	if vm.sp == 0 {
+		return
+	}
+	if vm.profile == NumericInteger {
+		vm.stack[vm.sp-1] = vm.checkLoaded(vm.stack[vm.sp-1])
+	}
+	if vm.trace != nil && vm.stack[vm.sp-1].Typ == TypeBool {
+		v := vm.stack[vm.sp-1]
+		vm.recordCheck(bytecode.OpLoadVar, v, Value{}, Value{}, v.Bool)
 	}
 }
 
@@ -258,15 +407,20 @@ func setNum(s *Value, n float64) {
 	s.Typ, s.Num = TypeNumber, n
 }
 
+// strAtIdx resolves a string pool index from the immutable snapshot when in range.
+func (vm *VM) strAtIdx(idx uint16) string {
+	if int(idx) < len(vm.strs) {
+		return vm.strs[idx]
+	}
+	return vm.strPool.Get(idx)
+}
+
 // strAt is toStr for a string Value read through a pointer.
 func (vm *VM) strAt(v *Value) string {
 	if s, ok := v.Any.(string); ok {
 		return s
 	}
-	if int(v.Str) < len(vm.strs) {
-		return vm.strs[v.Str]
-	}
-	return vm.strPool.Get(v.Str)
+	return vm.strAtIdx(v.Str)
 }
 
 func (vm *VM) pop() Value {
@@ -335,55 +489,103 @@ func EvalRules(rs *bytecode.CompiledRuleset, dc DataContext, sp *StringPool, rul
 }
 
 func evalRuleSelection(rs *bytecode.CompiledRuleset, dc DataContext, evaluator *VM, rules []bytecode.RuleHeader, tags []string) ([]MatchedRule, error) {
-	var matched []MatchedRule
-	evalNanos := resolveEvalTime(dc).UTC().UnixNano()
+	return evalRuleSelectionInto(rs, dc, evaluator, rules, tags, nil)
+}
+
+// evalRuleSelectionInto is evalRuleSelection with a reusable result buffer:
+// dst is truncated to dst[:0] and its slots are overwritten in place. A
+// reused slot's Params map is cleared and refilled when the new match has
+// action parameters, and dropped (left nil) when it has none, exactly the
+// map shapes evalRuleSelection produces. On error it returns nil, like
+// evalRuleSelection; the caller's dst header is untouched but its backing
+// slots may be partially overwritten, which the next call reuses anyway.
+func evalRuleSelectionInto(rs *bytecode.CompiledRuleset, dc DataContext, evaluator *VM, rules []bytecode.RuleHeader, tags []string, dst []MatchedRule) ([]MatchedRule, error) {
+	orig := dst
+	matched := dst[:0]
+	var evalNanos int64
+	hasWindows := false
+	for i := range rules {
+		if rules[i].HasActiveFrom || rules[i].HasActiveUntil {
+			hasWindows = true
+			break
+		}
+	}
+	if hasWindows {
+		evalNanos = resolveEvalTime(dc).UTC().UnixNano()
+	}
 	evaluator.resetElseRows()
 	defer evaluator.resetTransient()
+
+	pos := 0
+	// reuseMap returns the Params map parked in the next reusable dst slot,
+	// cleared for refilling, or nil for a fresh slot. Parameterless matches
+	// never take the map (their Params stay nil), which is the same shape
+	// evalActionParams produces today.
+	reuseMap := func() map[string]any {
+		if pos >= len(orig) {
+			return nil
+		}
+		m := orig[pos].Params
+		if m != nil {
+			clear(m)
+		}
+		return m
+	}
 
 	for i := range rules {
 		rule := &rules[i]
 		if len(tags) != 0 && !rs.RuleMatchesTags(*rule, tags) {
 			continue
 		}
-		if (rule.HasActiveFrom || rule.HasActiveUntil) && !withinWindow(*rule, evalNanos) {
+		if hasWindows && (rule.HasActiveFrom || rule.HasActiveUntil) && !withinWindow(*rule, evalNanos) {
 			continue
 		}
 		evaluator.resetTransient()
 
 		result := evaluator.evalCondition(rs.Instructions, rule.ConditionOff, rule.ConditionLen, dc)
 		if evaluator.err != nil {
-			return nil, fmt.Errorf("rule %s: %w", evaluator.strPool.Get(rule.NameIdx), evaluator.err)
+			return nil, fmt.Errorf("rule %s: %w", evaluator.strAtIdx(rule.NameIdx), evaluator.err)
 		}
 
 		if result {
 			mr := MatchedRule{
-				Name:     evaluator.strPool.Get(rule.NameIdx),
+				Name:     evaluator.strAtIdx(rule.NameIdx),
 				Priority: int(rule.Priority),
 			}
 			if int(rule.ActionIdx) < len(rs.Actions) {
 				action := rs.Actions[rule.ActionIdx]
-				mr.Action = evaluator.strPool.Get(action.NameIdx)
-				params, err := evaluator.evalActionParams(rs.Instructions, action.Params, dc)
-				if err != nil {
-					return nil, fmt.Errorf("rule %s action %s: %w", mr.Name, mr.Action, err)
+				mr.Action = evaluator.strAtIdx(action.NameIdx)
+				if len(action.Params) > 0 {
+					params, err := evaluator.evalActionParamsInto(rs.Instructions, action.Params, dc, reuseMap())
+					if err != nil {
+						return nil, fmt.Errorf("rule %s action %s: %w", mr.Name, mr.Action, err)
+					}
+					mr.Params = params
+				} else {
+					_ = reuseMap() // clear a parked map we are not keeping
 				}
-				mr.Params = params
 			}
 			matched = append(matched, mr)
+			pos++
 		} else if rule.FallbackIdx != 0 && int(rule.FallbackIdx) < len(rs.Actions) {
 			action := rs.Actions[rule.FallbackIdx]
 			mr := MatchedRule{
-				Name:     evaluator.strPool.Get(rule.NameIdx),
+				Name:     evaluator.strAtIdx(rule.NameIdx),
 				Priority: int(rule.Priority),
-				Action:   evaluator.strPool.Get(action.NameIdx),
+				Action:   evaluator.strAtIdx(action.NameIdx),
 				Fallback: true,
 			}
-			params, err := evaluator.evalActionParams(rs.Instructions, action.Params, dc)
-			if err != nil {
-				return nil, fmt.Errorf("rule %s fallback %s: %w", mr.Name, mr.Action, err)
+			if len(action.Params) > 0 {
+				params, err := evaluator.evalActionParamsInto(rs.Instructions, action.Params, dc, reuseMap())
+				if err != nil {
+					return nil, fmt.Errorf("rule %s fallback %s: %w", mr.Name, mr.Action, err)
+				}
+				mr.Params = params
+			} else {
+				_ = reuseMap()
 			}
-			mr.Params = params
 			matched = append(matched, mr)
+			pos++
 		}
 	}
 
@@ -552,32 +754,151 @@ func (vm *VM) evalCondition(instrs []byte, off, length uint32, dc DataContext) b
 	}
 
 	end := off + length
+	if uint32(len(instrs)) < end {
+		end = uint32(len(instrs))
+	}
 	ip := off
-	vm.idc, _ = dc.(IndexedDataContext)
+	idc, _ := dc.(IndexedDataContext)
+	vm.idc = idc
+	// Bind slot lookups for this context once per condition, not per load:
+	// ensureSlots reuses varSlots while dc is the bound instance (or another
+	// map context over the same pool) and rebuilds it when either changes.
+	sdc := vm.ensureSlots(dc)
+	hasTrace := vm.trace != nil
+	strs := vm.strs
+	nums := vm.nums
+	localMask := vm.localMask
 
-	for ip < end {
+	for ip+bytecode.InstrSize <= end {
 		vm.budgetSteps++
 		if vm.budgetSteps > maxInstructionsPerEval {
+			vm.ip = ip
 			vm.err = fmt.Errorf("instruction limit exceeded after %d steps", maxInstructionsPerEval)
 			return false
 		}
-		if ip+bytecode.InstrSize > uint32(len(instrs)) {
-			break
-		}
-		vm.ip = ip
 
 		op := bytecode.OpCode(instrs[ip])
 		flags := instrs[ip+1]
 		arg := uint16(instrs[ip+2]) | uint16(instrs[ip+3])<<8
 
-		if vm.fastOp(op, flags, arg, dc) {
-			if vm.err != nil {
+		switch op {
+		case bytecode.OpLoadVar:
+			if vm.sp >= maxStack {
+				vm.ip = ip
+				vm.stackOverflow()
 				return false
+			}
+			var key string
+			if int(arg) < len(strs) {
+				key = strs[arg]
+			} else {
+				key = vm.strPool.Get(arg)
+			}
+			var v Value
+			if localMask != nil && (int(arg) >= len(localMask) || !localMask[arg]) {
+				// Known non-local: a bound slot is the O(1) fetch; indexed and
+				// name lookups remain the fallback for slots a context lacks
+				// or declines.
+				if sv, ok := vm.slotValue(arg, sdc); ok {
+					v = sv
+				} else if idc != nil {
+					v = idc.GetIndexed(arg, key)
+				} else {
+					v = dc.Get(key)
+				}
+			} else if local, ok := vm.lookupLocal(key); ok {
+				v = local
+			} else if sv, ok := vm.slotValue(arg, sdc); ok {
+				v = sv
+			} else if idc != nil {
+				v = idc.GetIndexed(arg, key)
+			} else {
+				v = dc.Get(key)
+			}
+			s := &vm.stack[vm.sp]
+			s.Typ, s.Bool, s.Str, s.ListIdx, s.ListLen, s.Num, s.Any = v.Typ, v.Bool, v.Str, v.ListIdx, v.ListLen, v.Num, v.Any
+			vm.sp++
+			if vm.sp > vm.stackHigh {
+				vm.stackHigh = vm.sp
+			}
+			if vm.profile == NumericInteger || hasTrace {
+				vm.ip = ip
+				if vm.profile == NumericInteger {
+					vm.stack[vm.sp-1] = vm.checkLoaded(vm.stack[vm.sp-1])
+					if vm.err != nil {
+						return false
+					}
+				}
+				if hasTrace && vm.stack[vm.sp-1].Typ == TypeBool {
+					tv := vm.stack[vm.sp-1]
+					vm.recordCheck(bytecode.OpLoadVar, tv, Value{}, Value{}, tv.Bool)
+				}
 			}
 			ip += bytecode.InstrSize
 			continue
-		}
-		switch op {
+
+		case bytecode.OpLoadNum:
+			if vm.sp >= maxStack {
+				vm.ip = ip
+				vm.stackOverflow()
+				return false
+			}
+			var n float64
+			if int(arg) < len(nums) {
+				n = nums[arg]
+			} else {
+				n = vm.pool.GetNumber(arg)
+			}
+			s := &vm.stack[vm.sp]
+			if s.Any != nil {
+				s.Any = nil
+			}
+			s.Typ, s.Bool, s.Str, s.ListIdx, s.ListLen, s.Num = TypeNumber, false, 0, 0, 0, n
+			vm.sp++
+			if vm.sp > vm.stackHigh {
+				vm.stackHigh = vm.sp
+			}
+			ip += bytecode.InstrSize
+			continue
+
+		case bytecode.OpLoadBool:
+			if vm.sp >= maxStack {
+				vm.ip = ip
+				vm.stackOverflow()
+				return false
+			}
+			s := &vm.stack[vm.sp]
+			if s.Any != nil {
+				s.Any = nil
+			}
+			s.Typ, s.Bool, s.Str, s.ListIdx, s.ListLen, s.Num = TypeBool, arg == 1, 0, 0, 0, 0
+			vm.sp++
+			if vm.sp > vm.stackHigh {
+				vm.stackHigh = vm.sp
+			}
+			ip += bytecode.InstrSize
+			continue
+
+		case bytecode.OpLoadStr:
+			if flags == 0 {
+				if vm.sp >= maxStack {
+					vm.ip = ip
+					vm.stackOverflow()
+					return false
+				}
+				s := &vm.stack[vm.sp]
+				if s.Any != nil {
+					s.Any = nil
+				}
+				s.Typ, s.Bool, s.Str, s.ListIdx, s.ListLen, s.Num = TypeString, false, arg, 0, 0, 0
+				vm.sp++
+				if vm.sp > vm.stackHigh {
+					vm.stackHigh = vm.sp
+				}
+				ip += bytecode.InstrSize
+				continue
+			}
+
 		case bytecode.OpJumpIfFalse:
 			if !vm.topBool() {
 				ip += uint32(arg)
@@ -585,6 +906,7 @@ func (vm *VM) evalCondition(instrs []byte, off, length uint32, dc DataContext) b
 				ip += bytecode.InstrSize
 			}
 			continue
+
 		case bytecode.OpJumpIfTrue:
 			if vm.topBool() {
 				ip += uint32(arg)
@@ -592,8 +914,133 @@ func (vm *VM) evalCondition(instrs []byte, off, length uint32, dc DataContext) b
 				ip += bytecode.InstrSize
 			}
 			continue
+
+		case bytecode.OpRuleMatch:
+			if vm.sp > 0 {
+				s := &vm.stack[vm.sp-1]
+				return s.Typ == TypeBool && s.Bool
+			}
+			return false
+
+		case bytecode.OpAnd:
+			if vm.sp >= 2 {
+				pb, pa := &vm.stack[vm.sp-1], &vm.stack[vm.sp-2]
+				b, a := pb.Typ == TypeBool && pb.Bool, pa.Typ == TypeBool && pa.Bool
+				if pb.Any != nil {
+					pb.Any = nil
+				}
+				if pa.Any != nil {
+					pa.Any = nil
+				}
+				vm.sp--
+				pa.Typ, pa.Bool, pa.Str, pa.ListIdx, pa.ListLen, pa.Num = TypeBool, a && b, 0, 0, 0, 0
+				ip += bytecode.InstrSize
+				continue
+			}
+
+		case bytecode.OpOr:
+			if vm.sp >= 2 {
+				pb, pa := &vm.stack[vm.sp-1], &vm.stack[vm.sp-2]
+				b, a := pb.Typ == TypeBool && pb.Bool, pa.Typ == TypeBool && pa.Bool
+				if pb.Any != nil {
+					pb.Any = nil
+				}
+				if pa.Any != nil {
+					pa.Any = nil
+				}
+				vm.sp--
+				pa.Typ, pa.Bool, pa.Str, pa.ListIdx, pa.ListLen, pa.Num = TypeBool, a || b, 0, 0, 0, 0
+				ip += bytecode.InstrSize
+				continue
+			}
+
+		case bytecode.OpNot:
+			if vm.sp >= 1 {
+				p := &vm.stack[vm.sp-1]
+				b := !(p.Typ == TypeBool && p.Bool)
+				if p.Any != nil {
+					p.Any = nil
+				}
+				p.Typ, p.Bool, p.Str, p.ListIdx, p.ListLen, p.Num = TypeBool, b, 0, 0, 0, 0
+				ip += bytecode.InstrSize
+				continue
+			}
+
+		case bytecode.OpEq, bytecode.OpNeq, bytecode.OpGt, bytecode.OpGte, bytecode.OpLt, bytecode.OpLte:
+			if !hasTrace && vm.sp >= 2 {
+				a, b := &vm.stack[vm.sp-2], &vm.stack[vm.sp-1]
+				if a.Typ == TypeNumber && b.Typ == TypeNumber {
+					var result bool
+					switch op {
+					case bytecode.OpEq:
+						result = a.Num == b.Num
+					case bytecode.OpNeq:
+						result = a.Num != b.Num
+					case bytecode.OpGt:
+						result = a.Num > b.Num
+					case bytecode.OpGte:
+						result = a.Num >= b.Num
+					case bytecode.OpLt:
+						result = a.Num < b.Num
+					default:
+						result = a.Num <= b.Num
+					}
+					vm.sp--
+					a.Typ, a.Bool, a.Str, a.ListIdx, a.ListLen, a.Num = TypeBool, result, 0, 0, 0, 0
+					ip += bytecode.InstrSize
+					continue
+				}
+				if (op == bytecode.OpEq || op == bytecode.OpNeq) && a.Typ <= TypeString && b.Typ <= TypeString {
+					var eq bool
+					switch {
+					case a.Typ != b.Typ:
+					case a.Typ == TypeNull:
+						eq = true
+					case a.Typ == TypeBool:
+						eq = a.Bool == b.Bool
+					case a.Typ == TypeString:
+						eq = (a.Any == nil && b.Any == nil && a.Str == b.Str) || vm.strAt(a) == vm.strAt(b)
+					}
+					if b.Any != nil {
+						b.Any = nil
+					}
+					if a.Any != nil {
+						a.Any = nil
+					}
+					vm.sp--
+					a.Typ, a.Bool, a.Str, a.ListIdx, a.ListLen, a.Num = TypeBool, eq == (op == bytecode.OpEq), 0, 0, 0, 0
+					ip += bytecode.InstrSize
+					continue
+				}
+			}
+
+		case bytecode.OpAdd, bytecode.OpSub, bytecode.OpMul:
+			if vm.profile == NumericDefault && vm.sp >= 2 {
+				a, b := &vm.stack[vm.sp-2], &vm.stack[vm.sp-1]
+				if a.Typ == TypeNumber && b.Typ == TypeNumber {
+					var r float64
+					switch op {
+					case bytecode.OpAdd:
+						r = a.Num + b.Num
+					case bytecode.OpSub:
+						r = a.Num - b.Num
+					default:
+						// float64(...) rounds the product and keeps it from fusing with
+						// a later add on arm64; see the general OpMul.
+						r = float64(a.Num * b.Num)
+					}
+					if r != r {
+						r = math.NaN()
+					}
+					vm.sp--
+					a.Typ, a.Bool, a.Str, a.ListIdx, a.ListLen, a.Num = TypeNumber, false, 0, 0, 0, r
+					ip += bytecode.InstrSize
+					continue
+				}
+			}
 		}
 
+		vm.ip = ip
 		if nextIP, handled, matched, done := vm.dispatchConditionOp(instrs, end, ip, op, flags, arg, dc); handled {
 			if vm.err != nil {
 				return false
@@ -626,6 +1073,9 @@ func (vm *VM) evalCondition(instrs []byte, off, length uint32, dc DataContext) b
 func (vm *VM) fastOp(op bytecode.OpCode, flags uint8, arg uint16, dc DataContext) bool {
 	switch op {
 	case bytecode.OpLoadVar:
+		if vm.trySlotLoadVar(arg, dc) {
+			return true
+		}
 		vm.loadVar(arg, dc)
 		return true
 	case bytecode.OpLoadNum:
@@ -739,10 +1189,23 @@ func (vm *VM) fastOp(op bytecode.OpCode, flags uint8, arg uint16, dc DataContext
 }
 
 func (vm *VM) evalActionParams(instrs []byte, params []bytecode.ActionParam, dc DataContext) (map[string]any, error) {
+	return vm.evalActionParamsInto(instrs, params, dc, nil)
+}
+
+// evalActionParamsInto is evalActionParams with a reusable destination map.
+// A nil dst allocates as before; a non-nil dst is cleared and refilled.
+// Parameterless actions still return a nil map, never an empty reused one,
+// so callers keep seeing the same nil-vs-map shape as evalActionParams.
+func (vm *VM) evalActionParamsInto(instrs []byte, params []bytecode.ActionParam, dc DataContext, dst map[string]any) (map[string]any, error) {
 	if len(params) == 0 {
 		return nil, nil
 	}
-	result := make(map[string]any, len(params))
+	result := dst
+	if result == nil {
+		result = make(map[string]any, len(params))
+	} else {
+		clear(result)
+	}
 	err := vm.eachActionParam(instrs, params, dc, func(key string, v Value) {
 		result[key] = vm.valueToAny(v)
 	})
@@ -785,7 +1248,7 @@ func (vm *VM) eachActionParam(instrs []byte, params []bytecode.ActionParam, dc D
 			break
 		}
 		if vm.sp > 0 {
-			emit(vm.strPool.Get(p.KeyIdx), vm.pop())
+			emit(vm.strAtIdx(p.KeyIdx), vm.pop())
 		}
 		if i == 0 && len(params) > 1 && len(vm.locals) > 0 {
 			lets = vm.pushFrame()
@@ -815,7 +1278,7 @@ func (vm *VM) valueToAny(v Value) any {
 		if s, ok := v.Any.(string); ok {
 			return s
 		}
-		return vm.strPool.Get(v.Str)
+		return vm.strAtIdx(v.Str)
 	case TypeList:
 		if items, ok := v.Any.([]any); ok {
 			return items
@@ -883,7 +1346,7 @@ func (vm *VM) toStr(v Value) string {
 		if s, ok := v.Any.(string); ok {
 			return s
 		}
-		return vm.strPool.Get(v.Str)
+		return vm.strAtIdx(v.Str)
 	}
 	return ""
 }

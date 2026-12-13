@@ -111,6 +111,7 @@ func BenchmarkVMEvalCondition(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			vm.sp = 0
 			vm.err = nil
+			vm.resetBudget()
 			if !vm.evalCondition(code, 0, uint32(len(code)), dc) {
 				b.Fatal("expected condition to match")
 			}
@@ -139,6 +140,7 @@ func BenchmarkVMEvalCondition(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			vm.sp = 0
 			vm.err = nil
+			vm.resetBudget()
 			if !vm.evalCondition(code, 0, uint32(len(code)), dc) {
 				b.Fatal("expected condition to match")
 			}

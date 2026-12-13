@@ -50,22 +50,100 @@ type Program struct {
 	Arbiters   []ArbiterDeclaration
 	Input      *ir.InputSchema
 	Warnings   []Diagnostic   // non-fatal diagnostics collected during compilation
-	pool       *vm.StringPool // internal, sealed from public API
-	poolOnce   sync.Once
+	pool       atomic.Pointer[rulesetStringPool]
+	evalPool   atomic.Pointer[rulesetEvaluatorPool]
+	condSrc    atomic.Pointer[condSourceCache]
 	selections atomic.Pointer[ruleSelections] // tag set -> selected rules, built on first use
 }
 
+type rulesetStringPool struct {
+	rs   *compiler.CompiledRuleset
+	pool *vm.StringPool
+}
+
+type rulesetEvaluatorPool struct {
+	rs   *compiler.CompiledRuleset
+	sp   *vm.StringPool
+	pool sync.Pool
+}
+
+type condSourceCache struct {
+	prog    *ir.Program
+	sources map[string]string
+}
+
 // stringPool returns the string pool, lazily initializing from the ruleset if needed.
+// Reassigning Program.Ruleset refreshes the pool cleanly.
 func (p *Program) stringPool() *vm.StringPool {
-	if p == nil {
+	if p == nil || p.Ruleset == nil {
 		return nil
 	}
-	p.poolOnce.Do(func() {
-		if p.Ruleset != nil {
-			p.pool = vm.NewStringPool(p.Ruleset.Constants.Strings())
+	rs := p.Ruleset
+	cur := p.pool.Load()
+	if cur != nil && cur.rs == rs {
+		return cur.pool
+	}
+	next := &rulesetStringPool{
+		rs:   rs,
+		pool: vm.NewStringPool(rs.Constants.Strings()),
+	}
+	p.pool.CompareAndSwap(cur, next)
+	return next.pool
+}
+
+func (p *Program) borrowEvaluator(rs *compiler.CompiledRuleset, sp *vm.StringPool) *vm.Evaluator {
+	if p == nil || rs == nil {
+		return vm.NewEvaluator(rs, sp)
+	}
+	cur := p.evalPool.Load()
+	if cur == nil || cur.rs != rs || cur.sp != sp {
+		fresh := &rulesetEvaluatorPool{rs: rs, sp: sp}
+		if p.evalPool.CompareAndSwap(cur, fresh) {
+			cur = fresh
+		} else {
+			cur = p.evalPool.Load()
 		}
-	})
-	return p.pool
+	}
+	if cur != nil && cur.rs == rs && cur.sp == sp {
+		if v := cur.pool.Get(); v != nil {
+			ev := v.(*vm.Evaluator)
+			ev.ResetForRequest()
+			return ev
+		}
+	}
+	return vm.NewEvaluator(rs, sp)
+}
+
+func (p *Program) releaseEvaluator(rs *compiler.CompiledRuleset, sp *vm.StringPool, ev *vm.Evaluator) {
+	if p == nil || ev == nil || rs == nil {
+		return
+	}
+	cur := p.evalPool.Load()
+	if cur == nil || cur.rs != rs || cur.sp != sp {
+		return
+	}
+	ev.ResetForRequest()
+	cur.pool.Put(ev)
+}
+
+func (p *Program) cachedConditionSources() map[string]string {
+	if p == nil || p.IR == nil || len(p.IR.Rules) == 0 {
+		return nil
+	}
+	cur := p.condSrc.Load()
+	if cur != nil && cur.prog == p.IR {
+		return cur.sources
+	}
+	sources := make(map[string]string, len(p.IR.Rules))
+	for _, rule := range p.IR.Rules {
+		if !rule.HasCondition {
+			continue
+		}
+		sources[rule.Name] = ir.RenderExpr(p.IR, rule.Condition)
+	}
+	next := &condSourceCache{prog: p.IR, sources: sources}
+	p.condSrc.CompareAndSwap(cur, next)
+	return sources
 }
 
 // maxCachedSelections bounds the tag sets one Program remembers. A program
